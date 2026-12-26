@@ -84,7 +84,6 @@ android {
 }
 
 dependencies {
-    implementation(project(":shared"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(compose.runtime)
