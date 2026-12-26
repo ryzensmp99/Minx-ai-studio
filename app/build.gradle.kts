@@ -9,7 +9,7 @@ android {
     namespace = "com.minxaistudio.app"
     compileSdk = 35
 
-    val ciVersionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1) + 100
+    val ciVersionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1) + 101
 
     defaultConfig {
         applicationId = "com.minxaistudio.app"
