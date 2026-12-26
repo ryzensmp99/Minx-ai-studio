@@ -1,3 +1,5 @@
+import org.gradle.api.file.FileTreeElement
+import org.gradle.api.specs.Spec
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -22,6 +24,21 @@ kotlin {
 
     sourceSets {
         val commonMain by getting {
+            kotlin.exclude(Spec<FileTreeElement> { element ->
+                val file = element.file
+                file.isFile &&
+                    file.extension == "kt" &&
+                    file.name != "MinxThemePreset.kt" &&
+                    file.path.replace('\\', '/').contains("/com/minxaistudio/app/") &&
+                    file.readText().let { src ->
+                        Regex("""package\s+com\.minxaistudio\.app\.theme\b""").containsMatchIn(src) &&
+                            (Regex("""enum\s+class\s+MinxThemePreset\b""").containsMatchIn(src) ||
+                                Regex("""fun\s+MinxStudioTheme\s*\(""").containsMatchIn(src) ||
+                                Regex("""object\s+MinxNeonTheme\b""").containsMatchIn(src) ||
+                                Regex("""data\s+class\s+NeonPalette\b""").containsMatchIn(src) ||
+                                Regex("""val\s+LocalNeonPalette\b""").containsMatchIn(src))
+                    }
+            })
             dependencies {
                 implementation(compose.runtime)
                 implementation(compose.foundation)
