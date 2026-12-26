@@ -1,20 +1,20 @@
 package com.minxaistudio.app
 
-import android.content.ContentValues
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Color as AndroidColor
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
-import android.provider.MediaStore
-import android.util.Base64
+import android.view.ViewGroup
+import android.widget.Button as AndroidButton
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import androidx.activity.ComponentActivity
-import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,8 +22,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -32,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -45,9 +44,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -59,13 +55,10 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -84,8 +77,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.BufferedReader
-import java.io.File
-import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
@@ -93,533 +84,1028 @@ import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.zip.ZipInputStream
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-class MainActivity : ComponentActivity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            window.isNavigationBarContrastEnforced = false
-        }
-        setContent {
-            MinxStudioRoot()
-        }
+private object StudioColors {
+    val Background = Color(0xFF070B14)
+    val Surface = Color(0xFF0F1629)
+    val SurfaceElevated = Color(0xFF161F38)
+    val Terminal = Color(0xFF050810)
+    val Border = Color(0xFF243252)
+    val Primary = Color(0xFF22D3EE)
+    val OnPrimary = Color(0xFF041016)
+    val Secondary = Color(0xFFA855F7)
+    val Success = Color(0xFF34D399)
+    val Warning = Color(0xFFFBBF24)
+    val Error = Color(0xFFFB7185)
+    val TextPrimary = Color(0xFFF1F5F9)
+    val TextSecondary = Color(0xFF94A3B8)
+}
+
+private val StudioDarkColorScheme = darkColorScheme(
+    primary = StudioColors.Primary,
+    onPrimary = StudioColors.OnPrimary,
+    secondary = StudioColors.Secondary,
+    onSecondary = Color.White,
+    background = StudioColors.Background,
+    onBackground = StudioColors.TextPrimary,
+    surface = StudioColors.Surface,
+    onSurface = StudioColors.TextPrimary,
+    surfaceVariant = StudioColors.SurfaceElevated,
+    onSurfaceVariant = StudioColors.TextSecondary,
+    secondaryContainer = Color(0xFF16324A),
+    onSecondaryContainer = StudioColors.Primary,
+    outline = StudioColors.Border,
+    error = StudioColors.Error,
+    onError = Color.White
+)
+
+private enum class StudioTab(val label: String, val badge: String) {
+    BUILD("Build", "+"),
+    PROJECTS("Projects", "="),
+    LIVE("Live", ">"),
+    SETTINGS("Settings", "*")
+}
+
+private enum class LogLevel(val tag: String, val color: Color) {
+    INFO("INFO", Color(0xFF94A3B8)),
+    OK("OK", Color(0xFF34D399)),
+    WARN("WARN", Color(0xFFFBBF24)),
+    ERROR("ERR", Color(0xFFFB7185)),
+    NET("NET", Color(0xFF22D3EE))
+}
+
+private data class GeminiModelOption(val id: String, val label: String, val note: String)
+
+private val GEMINI_MODELS = listOf(
+    GeminiModelOption("gemini-2.5-flash", "Gemini 2.5 Flash", "Fast default"),
+    GeminiModelOption("gemini-2.5-pro", "Gemini 2.5 Pro", "Deep reasoning"),
+    GeminiModelOption("gemini-2.0-flash", "Gemini 2.0 Flash", "Stable fallback")
+)
+
+private val PLATFORM_OPTIONS = listOf("Android", "Web", "Multiplatform", "Script")
+
+private val QUICK_PROMPTS = listOf(
+    "Modern habit tracker app with dark theme and streak stats",
+    "Responsive portfolio landing page with project cards",
+    "REST API task manager architecture in Kotlin"
+)
+
+private data class LogEntry(
+    val id: Long,
+    val timestamp: String,
+    val level: LogLevel,
+    val message: String
+)
+
+private data class SavedProject(
+    val id: String,
+    val name: String,
+    val prompt: String,
+    val platform: String,
+    val modelId: String,
+    val status: String,
+    val updatedAt: String,
+    val output: String
+)
+
+private data class StoreSnapshot(
+    val geminiApiKey: String,
+    val githubToken: String,
+    val selectedModelId: String,
+    val projects: List<SavedProject>,
+    val lastCrashReport: String,
+    val warnings: List<String>
+)
+
+private data class ApiResult(
+    val success: Boolean,
+    val statusCode: Int,
+    val body: String,
+    val errorMessage: String = ""
+)
+
+private val logSequence = AtomicLong(1L)
+
+private fun formatTimestampNow(): String {
+    return try {
+        SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+    } catch (_: Throwable) {
+        "--:--:--"
     }
 }
 
-private enum class StudioTab(val label: String) {
-    BUILD("Build"),
-    PROJECTS("Projects"),
-    LIVE("Live"),
-    SETTINGS("Settings")
+private fun formatDateNow(): String {
+    return try {
+        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+    } catch (_: Throwable) {
+        "Just now"
+    }
 }
 
-private enum class ThemeAccent(
-    val id: String,
-    val label: String,
-    val primary: Color,
-    val secondary: Color
-) {
-    CYAN("cyan", "Cyan", Color(0xFF00E5FF), Color(0xFF38BDF8)),
-    VIOLET("violet", "Violet", Color(0xFFA855F7), Color(0xFF818CF8)),
-    EMERALD("emerald", "Emerald", Color(0xFF10B981), Color(0xFF34D399)),
-    AMBER("amber", "Amber", Color(0xFFF59E0B), Color(0xFFFBBF24)),
-    ROSE("rose", "Rose", Color(0xFFF43F5E), Color(0xFFFB7185)),
-    BLUE("blue", "Blue", Color(0xFF3B82F6), Color(0xFF60A5FA));
+private fun formatThrowable(title: String, throwable: Throwable): String {
+    val message = throwable.message ?: "No message"
+    val trace = throwable.stackTraceToString().take(2500)
+    return "$title\n\n${throwable.javaClass.name}: $message\n\n$trace"
+}
+
+private fun maskSecret(secret: String): String {
+    val trimmed = secret.trim()
+    if (trimmed.isEmpty()) return "Not set"
+    if (trimmed.length <= 8) return "Saved (****)"
+    return "Saved (${trimmed.take(4)}...${trimmed.takeLast(4)})"
+}
+
+private fun sanitizeForLog(text: String, secret: String): String {
+    val trimmedSecret = secret.trim()
+    return if (trimmedSecret.length >= 6) {
+        text.replace(trimmedSecret, "[REDACTED]")
+    } else {
+        text
+    }
+}
+
+private fun copyToClipboard(context: Context, label: String, text: String): Boolean {
+    return try {
+        val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return false
+        manager.setPrimaryClip(ClipData.newPlainText(label, text))
+        true
+    } catch (_: Throwable) {
+        false
+    }
+}
+
+private fun deriveProjectName(rawName: String, prompt: String): String {
+    val cleanName = rawName.trim()
+    if (cleanName.isNotEmpty()) return cleanName.take(60)
+    val words = prompt.trim()
+        .split(Regex("\\s+"))
+        .filter { it.isNotBlank() }
+        .take(4)
+        .joinToString(" ")
+        .trim()
+    return if (words.isNotEmpty()) words.take(48) else "Gemini Project"
+}
+
+private class SafeStore(context: Context) {
+    private val prefs: SharedPreferences? = try {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    } catch (_: Throwable) {
+        null
+    }
+
+    fun loadSnapshot(): StoreSnapshot {
+        val warnings = mutableListOf<String>()
+        if (prefs == null) {
+            warnings.add("SharedPreferences unavailable; using in-memory defaults.")
+            return StoreSnapshot(
+                geminiApiKey = "",
+                githubToken = "",
+                selectedModelId = DEFAULT_MODEL_ID,
+                projects = emptyList(),
+                lastCrashReport = "",
+                warnings = warnings
+            )
+        }
+
+        val geminiKey = readString(KEY_GEMINI_API_KEY, "", warnings)
+        val githubToken = readString(KEY_GITHUB_TOKEN, "", warnings)
+        val storedModel = readString(KEY_GEMINI_MODEL, DEFAULT_MODEL_ID, warnings)
+        val validModel = GEMINI_MODELS.firstOrNull { it.id == storedModel }?.id ?: DEFAULT_MODEL_ID
+        val projectsJson = readString(KEY_PROJECTS_JSON, "", warnings)
+        val projects = parseProjectsSafely(projectsJson, warnings)
+        val lastCrash = readString(KEY_LAST_CRASH, "", warnings)
+
+        return StoreSnapshot(
+            geminiApiKey = geminiKey,
+            githubToken = githubToken,
+            selectedModelId = validModel,
+            projects = projects,
+            lastCrashReport = lastCrash,
+            warnings = warnings
+        )
+    }
+
+    fun saveSettings(geminiKey: String, githubToken: String, modelId: String): Boolean {
+        val target = prefs ?: return false
+        return try {
+            val safeModel = GEMINI_MODELS.firstOrNull { it.id == modelId }?.id ?: DEFAULT_MODEL_ID
+            target.edit()
+                .putString(KEY_GEMINI_API_KEY, geminiKey.trim())
+                .putString(KEY_GITHUB_TOKEN, githubToken.trim())
+                .putString(KEY_GEMINI_MODEL, safeModel)
+                .apply()
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun clearSecrets(): Boolean {
+        val target = prefs ?: return false
+        return try {
+            target.edit()
+                .remove(KEY_GEMINI_API_KEY)
+                .remove(KEY_GITHUB_TOKEN)
+                .apply()
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun saveProjects(projects: List<SavedProject>): Boolean {
+        val target = prefs ?: return false
+        return try {
+            val array = JSONArray()
+            projects.take(MAX_SAVED_PROJECTS).forEach { project ->
+                val obj = JSONObject()
+                obj.put("id", project.id)
+                obj.put("name", project.name.take(80))
+                obj.put("prompt", project.prompt.take(4000))
+                obj.put("platform", project.platform.take(40))
+                obj.put("modelId", project.modelId.take(60))
+                obj.put("status", project.status.take(40))
+                obj.put("updatedAt", project.updatedAt.take(40))
+                obj.put("output", project.output.take(MAX_SAVED_OUTPUT_CHARS))
+                array.put(obj)
+            }
+            target.edit().putString(KEY_PROJECTS_JSON, array.toString()).apply()
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun recordCrashSync(report: String) {
+        val target = prefs ?: return
+        try {
+            target.edit().putString(KEY_LAST_CRASH, report.take(4000)).commit()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun clearLastCrash(): Boolean {
+        val target = prefs ?: return false
+        return try {
+            target.edit().remove(KEY_LAST_CRASH).apply()
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun readString(key: String, defaultValue: String, warnings: MutableList<String>): String {
+        val target = prefs ?: return defaultValue
+        return try {
+            target.getString(key, defaultValue) ?: defaultValue
+        } catch (t: Throwable) {
+            warnings.add("Failed reading '$key': ${t.javaClass.simpleName}")
+            defaultValue
+        }
+    }
+
+    private fun parseProjectsSafely(rawJson: String, warnings: MutableList<String>): List<SavedProject> {
+        if (rawJson.isBlank()) return emptyList()
+        return try {
+            val array = JSONArray(rawJson)
+            val result = mutableListOf<SavedProject>()
+            val seenIds = mutableSetOf<String>()
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val rawId = obj.optString("id", "").trim()
+                val safeId = if (rawId.isNotEmpty() && seenIds.add(rawId)) {
+                    rawId
+                } else {
+                    val fallbackId = "proj_${System.currentTimeMillis()}_$i"
+                    seenIds.add(fallbackId)
+                    fallbackId
+                }
+                val rawModel = obj.optString("modelId", DEFAULT_MODEL_ID)
+                val safeModel = GEMINI_MODELS.firstOrNull { it.id == rawModel }?.id ?: DEFAULT_MODEL_ID
+                result.add(
+                    SavedProject(
+                        id = safeId,
+                        name = obj.optString("name", "Untitled Project").ifBlank { "Untitled Project" },
+                        prompt = obj.optString("prompt", ""),
+                        platform = obj.optString("platform", "Android").ifBlank { "Android" },
+                        modelId = safeModel,
+                        status = obj.optString("status", "Ready").ifBlank { "Ready" },
+                        updatedAt = obj.optString("updatedAt", ""),
+                        output = obj.optString("output", "")
+                    )
+                )
+            }
+            result
+        } catch (t: Throwable) {
+            warnings.add("Saved project list was reset due to invalid JSON: ${t.javaClass.simpleName}")
+            emptyList()
+        }
+    }
 
     companion object {
-        fun fromId(id: String?): ThemeAccent =
-            entries.firstOrNull { it.id == id } ?: CYAN
+        private const val PREFS_NAME = "minx_ai_studio_prefs"
+        private const val KEY_GEMINI_API_KEY = "gemini_api_key"
+        private const val KEY_GITHUB_TOKEN = "github_token"
+        private const val KEY_GEMINI_MODEL = "gemini_model"
+        private const val KEY_PROJECTS_JSON = "saved_projects_json"
+        private const val KEY_LAST_CRASH = "last_crash_report"
+        private const val DEFAULT_MODEL_ID = "gemini-2.5-flash"
+        private const val MAX_SAVED_PROJECTS = 40
+        private const val MAX_SAVED_OUTPUT_CHARS = 50000
     }
 }
 
-private data class GitHubRepo(
-    val fullName: String,
-    val name: String,
-    val description: String,
-    val language: String,
-    val defaultBranch: String,
-    val isPrivate: Boolean,
-    val updatedAt: String
-)
+private object StudioNetwork {
+    suspend fun generateWithGemini(
+        apiKey: String,
+        modelId: String,
+        projectName: String,
+        platform: String,
+        prompt: String
+    ): ApiResult = withContext(Dispatchers.IO) {
+        var connection: HttpURLConnection? = null
+        try {
+            val encodedKey = URLEncoder.encode(apiKey.trim(), "UTF-8")
+            val safeModel = GEMINI_MODELS.firstOrNull { it.id == modelId }?.id ?: "gemini-2.5-flash"
+            val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/$safeModel:generateContent?key=$encodedKey"
+            val fullPrompt = buildString {
+                appendLine("You are Minx AI Studio's software architect and engineer.")
+                appendLine("Project Name: $projectName")
+                appendLine("Target Platform: $platform")
+                appendLine("User Request: $prompt")
+                appendLine()
+                appendLine("Provide a concise, practical build plan including:")
+                appendLine("1. Architecture overview")
+                appendLine("2. Recommended file structure")
+                appendLine("3. Key implementation code snippets")
+                appendLine("4. Verification and build steps")
+            }
 
-private data class WorkflowRunInfo(
-    val id: Long,
-    val name: String,
-    val status: String,
-    val conclusion: String,
-    val htmlUrl: String,
-    val createdAt: String
-)
+            val payload = JSONObject().apply {
+                put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject().put(
+                            "parts",
+                            JSONArray().put(JSONObject().put("text", fullPrompt))
+                        )
+                    )
+                )
+                put(
+                    "generationConfig",
+                    JSONObject().apply {
+                        put("temperature", 0.6)
+                        put("maxOutputTokens", 4096)
+                    }
+                )
+            }
 
-private data class GeneratedFile(
-    val path: String,
-    val content: String
-)
+            connection = (URL(endpoint).openConnection() as? HttpURLConnection)
+                ?: return@withContext ApiResult(false, 0, "", "Unable to open HTTP connection")
 
-private class StudioPrefs(context: Context) {
-    private val prefs: SharedPreferences =
-        context.getSharedPreferences("minx_ai_studio_prefs", Context.MODE_PRIVATE)
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 20000
+            connection.readTimeout = 90000
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
 
-    var geminiApiKey: String
-        get() = prefs.getString("gemini_api_key", "") ?: ""
-        set(value) = prefs.edit().putString("gemini_api_key", value.trim()).apply()
+            connection.outputStream.use { output ->
+                output.write(payload.toString().toByteArray(Charsets.UTF_8))
+                output.flush()
+            }
 
-    var githubPat: String
-        get() = prefs.getString("github_pat", "") ?: ""
-        set(value) = prefs.edit().putString("github_pat", value.trim()).apply()
+            val code = connection.responseCode
+            val rawBody = readHttpBody(connection, code in 200..299)
+            if (code in 200..299) {
+                val text = extractGeminiText(rawBody)
+                if (text.isNotBlank()) {
+                    ApiResult(true, code, text)
+                } else {
+                    ApiResult(false, code, rawBody, "Gemini returned an empty response body.")
+                }
+            } else {
+                val errMsg = extractGeminiError(rawBody, code)
+                ApiResult(false, code, rawBody, sanitizeForLog(errMsg, apiKey))
+            }
+        } catch (t: Throwable) {
+            val safeMessage = sanitizeForLog(t.message ?: t.javaClass.simpleName, apiKey)
+            ApiResult(false, 0, "", "Network error: $safeMessage")
+        } finally {
+            try {
+                connection?.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
-    var themeAccent: ThemeAccent
-        get() = ThemeAccent.fromId(prefs.getString("theme_id", ThemeAccent.CYAN.id))
-        set(value) = prefs.edit().putString("theme_id", value.id).apply()
+    suspend fun testGeminiKey(apiKey: String): ApiResult = withContext(Dispatchers.IO) {
+        var connection: HttpURLConnection? = null
+        try {
+            val encodedKey = URLEncoder.encode(apiKey.trim(), "UTF-8")
+            val endpoint = "https://generativelanguage.googleapis.com/v1beta/models?key=$encodedKey"
+            connection = (URL(endpoint).openConnection() as? HttpURLConnection)
+                ?: return@withContext ApiResult(false, 0, "", "Unable to open HTTP connection")
+            connection.requestMethod = "GET"
+            connection.connectTimeout = 15000
+            connection.readTimeout = 20000
 
-    var selectedRepo: String
-        get() = prefs.getString("selected_repo", "ryzensmp99/Minx-AI-Studio") ?: "ryzensmp99/Minx-AI-Studio"
-        set(value) = prefs.edit().putString("selected_repo", value.trim()).apply()
+            val code = connection.responseCode
+            val rawBody = readHttpBody(connection, code in 200..299)
+            if (code in 200..299) {
+                val count = try {
+                    JSONObject(rawBody).optJSONArray("models")?.length() ?: 0
+                } catch (_: Throwable) {
+                    0
+                }
+                ApiResult(true, code, "Gemini key valid ($count models accessible).")
+            } else {
+                ApiResult(false, code, rawBody, sanitizeForLog(extractGeminiError(rawBody, code), apiKey))
+            }
+        } catch (t: Throwable) {
+            ApiResult(false, 0, "", sanitizeForLog(t.message ?: t.javaClass.simpleName, apiKey))
+        } finally {
+            try {
+                connection?.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
-    var selectedTarget: String
-        get() = prefs.getString("selected_target", "Android App") ?: "Android App"
-        set(value) = prefs.edit().putString("selected_target", value).apply()
+    suspend fun testGitHubToken(token: String): ApiResult = withContext(Dispatchers.IO) {
+        var connection: HttpURLConnection? = null
+        try {
+            connection = (URL("https://api.github.com/user").openConnection() as? HttpURLConnection)
+                ?: return@withContext ApiResult(false, 0, "", "Unable to open HTTP connection")
+            connection.requestMethod = "GET"
+            connection.connectTimeout = 15000
+            connection.readTimeout = 20000
+            connection.setRequestProperty("Authorization", "Bearer ${token.trim()}")
+            connection.setRequestProperty("Accept", "application/vnd.github+json")
+            connection.setRequestProperty("User-Agent", "Minx-AI-Studio-Android")
 
-    var lastPrompt: String
-        get() = prefs.getString("last_prompt", "") ?: ""
-        set(value) = prefs.edit().putString("last_prompt", value).apply()
+            val code = connection.responseCode
+            val rawBody = readHttpBody(connection, code in 200..299)
+            if (code in 200..299) {
+                val login = try {
+                    JSONObject(rawBody).optString("login", "authenticated")
+                } catch (_: Throwable) {
+                    "authenticated"
+                }
+                ApiResult(true, code, "Connected to GitHub as @$login")
+            } else {
+                val errMsg = try {
+                    JSONObject(rawBody).optString("message", "HTTP $code")
+                } catch (_: Throwable) {
+                    "HTTP $code"
+                }
+                ApiResult(false, code, rawBody, sanitizeForLog(errMsg, token))
+            }
+        } catch (t: Throwable) {
+            ApiResult(false, 0, "", sanitizeForLog(t.message ?: t.javaClass.simpleName, token))
+        } finally {
+            try {
+                connection?.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
-    var activeModel: String
-        get() = prefs.getString("active_model", "gemini-4-hydrogen") ?: "gemini-4-hydrogen"
-        set(value) = prefs.edit().putString("active_model", value).apply()
+    private fun readHttpBody(connection: HttpURLConnection, isSuccess: Boolean): String {
+        val stream = (if (isSuccess) connection.inputStream else connection.errorStream) ?: return ""
+        return try {
+            BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
+                reader.readText()
+            }
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private fun extractGeminiText(rawJson: String): String {
+        return try {
+            val root = JSONObject(rawJson)
+            val candidates = root.optJSONArray("candidates") ?: return ""
+            val first = candidates.optJSONObject(0) ?: return ""
+            val content = first.optJSONObject("content") ?: return ""
+            val parts = content.optJSONArray("parts") ?: return ""
+            buildString {
+                for (i in 0 until parts.length()) {
+                    val partText = parts.optJSONObject(i)?.optString("text", "") ?: ""
+                    if (partText.isNotEmpty()) {
+                        if (isNotEmpty()) append("\n")
+                        append(partText)
+                    }
+                }
+            }.trim()
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private fun extractGeminiError(rawJson: String, code: Int): String {
+        return try {
+            val root = JSONObject(rawJson)
+            val errorObj = root.optJSONObject("error")
+            val message = errorObj?.optString("message", "") ?: ""
+            if (message.isNotBlank()) "HTTP $code: $message" else "HTTP $code"
+        } catch (_: Throwable) {
+            "HTTP $code"
+        }
+    }
 }
 
-private val TARGET_OPTIONS = listOf(
-    "Android App",
-    "Minecraft Mod",
-    "Minecraft Plugin",
-    "Script (install.sh)",
-    "Launcher (Mojo/Custom)"
-)
+class MainActivity : ComponentActivity() {
 
-private val MODEL_CHAIN = listOf(
-    "gemini-4-hydrogen",
-    "gemini-4-helium",
-    "gemini-2.5-flash"
-)
+    private var safeStore: SafeStore? = null
 
-@OptIn(ExperimentalMaterial3Api::class)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        try {
+            val store = SafeStore(applicationContext)
+            safeStore = store
+            installSafeCrashHandler(store)
+            val initialSnapshot = store.loadSnapshot()
+            val versionLabel = readAppVersionName()
+
+            setContent {
+                MinxAIStudioApp(
+                    store = store,
+                    initialSnapshot = initialSnapshot,
+                    appVersion = versionLabel,
+                    onFatalError = { errorText ->
+                        runOnUiThread { showFallbackErrorView(errorText) }
+                    }
+                )
+            }
+        } catch (t: Throwable) {
+            showFallbackErrorView(formatThrowable("Minx AI Studio Startup Error", t))
+        }
+    }
+
+    private fun readAppVersionName(): String {
+        return try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.0"
+        } catch (_: Throwable) {
+            "2.0"
+        }
+    }
+
+    private fun installSafeCrashHandler(store: SafeStore) {
+        try {
+            val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                val report = formatThrowable("Uncaught error on ${thread.name}", throwable)
+                store.recordCrashSync(report)
+                if (thread.name != "main" && !isFinishing && !isDestroyed) {
+                    runOnUiThread { showFallbackErrorView(report) }
+                } else {
+                    previousHandler?.uncaughtException(thread, throwable)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun showFallbackErrorView(errorText: String) {
+        try {
+            val scroll = ScrollView(this).apply {
+                setBackgroundColor(AndroidColor.rgb(7, 11, 20))
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+            val container = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(48, 96, 48, 64)
+            }
+            val title = TextView(this).apply {
+                text = "Minx AI Studio Recovery Screen"
+                setTextColor(AndroidColor.rgb(251, 113, 133))
+                textSize = 20f
+            }
+            val subtitle = TextView(this).apply {
+                text = "An error was caught safely so you can inspect it instead of the app closing silently."
+                setTextColor(AndroidColor.rgb(148, 163, 184))
+                textSize = 14f
+                setPadding(0, 16, 0, 24)
+            }
+            val details = TextView(this).apply {
+                text = errorText
+                setTextColor(AndroidColor.rgb(241, 245, 249))
+                setBackgroundColor(AndroidColor.rgb(15, 22, 41))
+                setTextIsSelectable(true)
+                textSize = 12f
+                setPadding(24, 24, 24, 24)
+            }
+            val copyButton = AndroidButton(this).apply {
+                text = "Copy Error"
+                setOnClickListener {
+                    copyToClipboard(this@MainActivity, "Minx Error", errorText)
+                }
+            }
+            val retryButton = AndroidButton(this).apply {
+                text = "Reload App"
+                setOnClickListener {
+                    recreate()
+                }
+            }
+            container.addView(title)
+            container.addView(subtitle)
+            container.addView(details)
+            container.addView(copyButton)
+            container.addView(retryButton)
+            scroll.addView(container)
+            setContentView(scroll)
+        } catch (_: Throwable) {
+        }
+    }
+}
+
 @Composable
-private fun MinxStudioRoot() {
+private fun MinxAIStudioApp(
+    store: SafeStore,
+    initialSnapshot: StoreSnapshot,
+    appVersion: String,
+    onFatalError: (String) -> Unit
+) {
     val context = LocalContext.current
-    val studioPrefs = remember { StudioPrefs(context) }
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var currentTab by remember { mutableStateOf(StudioTab.BUILD) }
-    var themeAccent by remember { mutableStateOf(studioPrefs.themeAccent) }
-
-    var geminiApiKey by remember { mutableStateOf(studioPrefs.geminiApiKey) }
-    var githubPat by remember { mutableStateOf(studioPrefs.githubPat) }
-
-    var projectRepo by remember { mutableStateOf(studioPrefs.selectedRepo) }
-    var selectedTarget by remember { mutableStateOf(studioPrefs.selectedTarget) }
-    var promptText by remember { mutableStateOf(studioPrefs.lastPrompt) }
-
-    var activeModel by remember { mutableStateOf(studioPrefs.activeModel) }
-    var retryCount by remember { mutableIntStateOf(0) }
+    var activeTab by remember { mutableStateOf(StudioTab.BUILD) }
+    var geminiApiKey by remember { mutableStateOf(initialSnapshot.geminiApiKey) }
+    var githubToken by remember { mutableStateOf(initialSnapshot.githubToken) }
+    var selectedModelId by remember { mutableStateOf(initialSnapshot.selectedModelId) }
+    var projectNameInput by remember { mutableStateOf("") }
+    var promptInput by remember { mutableStateOf("") }
+    var selectedPlatform by remember { mutableStateOf(PLATFORM_OPTIONS.first()) }
+    var latestOutput by remember { mutableStateOf("") }
+    var latestOutputTitle by remember { mutableStateOf("") }
     var isBuilding by remember { mutableStateOf(false) }
-    var isFetchingRepos by remember { mutableStateOf(false) }
-    var isFetchingLogs by remember { mutableStateOf(false) }
-    var isDownloadingApk by remember { mutableStateOf(false) }
+    var lastErrorScreenText by remember { mutableStateOf<String?>(null) }
+    var previousCrashBanner by remember { mutableStateOf(initialSnapshot.lastCrashReport) }
 
-    val repos = remember { mutableStateListOf<GitHubRepo>() }
-    var reposError by remember { mutableStateOf<String?>(null) }
-
-    var latestRun by remember { mutableStateOf<WorkflowRunInfo?>(null) }
-    val logLines = remember { mutableStateListOf<String>() }
-
-    fun appendLog(message: String) {
-        val stamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-        logLines.add("[$stamp] $message")
-        if (logLines.size > 400) {
-            logLines.removeAt(0)
-        }
+    val projects = remember {
+        mutableStateListOf<SavedProject>().apply { addAll(initialSnapshot.projects) }
     }
+    val logs = remember { mutableStateListOf<LogEntry>() }
 
-    suspend fun refreshRepos() {
-        if (githubPat.isBlank()) {
-            reposError = "Save your GitHub Personal Access Token in Settings to load repositories."
-            return
-        }
-        isFetchingRepos = true
-        reposError = null
-        val result = withContext(Dispatchers.IO) {
-            fetchGitHubRepos(githubPat)
-        }
-        isFetchingRepos = false
-        result.fold(
-            onSuccess = { fetched ->
-                repos.clear()
-                repos.addAll(fetched)
-            },
-            onFailure = { err ->
-                reposError = err.message ?: "Failed to fetch repositories."
+    fun addLog(level: LogLevel, message: String) {
+        try {
+            logs.add(
+                0,
+                LogEntry(
+                    id = logSequence.getAndIncrement(),
+                    timestamp = formatTimestampNow(),
+                    level = level,
+                    message = sanitizeForLog(sanitizeForLog(message, geminiApiKey), githubToken)
+                )
+            )
+            if (logs.size > 200) {
+                logs.removeRange(200, logs.size)
             }
-        )
+        } catch (_: Throwable) {
+        }
     }
 
-    suspend fun refreshLiveLogs(repoFullName: String) {
-        val cleanedRepo = repoFullName.trim()
-        if (!cleanedRepo.contains("/")) {
-            appendLog("Specify repository as owner/repo (for example: ryzensmp99/Minx-AI-Studio).")
-            return
-        }
-        isFetchingLogs = true
-        val result = withContext(Dispatchers.IO) {
-            fetchLatestActionsRunAndLogs(cleanedRepo, githubPat)
-        }
-        isFetchingLogs = false
-        result.fold(
-            onSuccess = { (runInfo, lines) ->
-                latestRun = runInfo
-                logLines.clear()
-                if (lines.isEmpty()) {
-                    appendLog("No workflow log lines available yet for $cleanedRepo.")
-                } else {
-                    logLines.addAll(lines)
-                }
-            },
-            onFailure = { err ->
-                appendLog("Error loading GitHub Actions logs: ${err.message}")
-            }
-        )
-    }
-
-    fun startRealBuild() {
-        val targetRepoInput = projectRepo.trim()
-        val prompt = promptText.trim()
-        if (targetRepoInput.isBlank()) {
-            scope.launch { snackbarHostState.showSnackbar("Enter a project name or GitHub repo.") }
-            return
-        }
-        if (githubPat.isBlank()) {
-            scope.launch { snackbarHostState.showSnackbar("Enter and save your GitHub PAT in Settings first.") }
-            currentTab = StudioTab.SETTINGS
-            return
-        }
-        if (prompt.isNotBlank() && geminiApiKey.isBlank()) {
-            scope.launch { snackbarHostState.showSnackbar("Enter and save your Gemini API Key in Settings first.") }
-            currentTab = StudioTab.SETTINGS
-            return
-        }
-
-        studioPrefs.selectedRepo = targetRepoInput
-        studioPrefs.selectedTarget = selectedTarget
-        studioPrefs.lastPrompt = prompt
-
-        currentTab = StudioTab.LIVE
-        isBuilding = true
-        retryCount = 0
-        logLines.clear()
-        appendLog("Starting build pipeline for '$targetRepoInput' [$selectedTarget]")
-
+    fun showNotice(message: String) {
         scope.launch {
             try {
-                val resolvedRepoResult = withContext(Dispatchers.IO) {
-                    resolveOrCreateRepo(targetRepoInput, githubPat)
-                }
-                val resolvedRepo = resolvedRepoResult.getOrElse { err ->
-                    appendLog("Repository resolution failed: ${err.message}")
-                    isBuilding = false
-                    return@launch
-                }
-                projectRepo = resolvedRepo
-                studioPrefs.selectedRepo = resolvedRepo
-                appendLog("Target repository: $resolvedRepo")
-
-                if (prompt.isNotBlank()) {
-                    var generatedFiles: List<GeneratedFile>? = null
-                    var lastModelError: String? = null
-                    val startIdx = MODEL_CHAIN.indexOf(activeModel).coerceAtLeast(0)
-                    val orderedModels = MODEL_CHAIN.drop(startIdx) + MODEL_CHAIN.take(startIdx)
-
-                    for ((attemptIdx, modelName) in orderedModels.withIndex()) {
-                        activeModel = modelName
-                        studioPrefs.activeModel = modelName
-                        retryCount = attemptIdx
-                        appendLog("Calling model '$modelName' (attempt ${attemptIdx + 1}/${orderedModels.size})...")
-                        val genResult = withContext(Dispatchers.IO) {
-                            generateFilesWithGemini(
-                                apiKey = geminiApiKey,
-                                model = modelName,
-                                repo = resolvedRepo,
-                                target = selectedTarget,
-                                prompt = prompt
-                            )
-                        }
-                        if (genResult.isSuccess) {
-                            generatedFiles = genResult.getOrNull()
-                            appendLog("Model '$modelName' generated ${generatedFiles?.size ?: 0} file(s).")
-                            break
-                        } else {
-                            lastModelError = genResult.exceptionOrNull()?.message ?: "Unknown Gemini API error"
-                            appendLog("Model '$modelName' failed: $lastModelError")
-                        }
-                    }
-
-                    if (generatedFiles.isNullOrEmpty()) {
-                        appendLog("Build aborted: ${lastModelError ?: "No files generated."}")
-                        isBuilding = false
-                        return@launch
-                    }
-
-                    for (file in generatedFiles) {
-                        appendLog("Pushing ${file.path} to $resolvedRepo...")
-                        val pushRes = withContext(Dispatchers.IO) {
-                            upsertGitHubFile(resolvedRepo, githubPat, file.path, file.content, "Update ${file.path} via Minx AI Studio")
-                        }
-                        if (pushRes.isFailure) {
-                            appendLog("Failed pushing ${file.path}: ${pushRes.exceptionOrNull()?.message}")
-                            isBuilding = false
-                            return@launch
-                        }
-                    }
-                    appendLog("All files committed and pushed to $resolvedRepo.")
-                } else {
-                    appendLog("No prompt entered; dispatching existing GitHub Actions workflow on $resolvedRepo...")
-                    val dispatchRes = withContext(Dispatchers.IO) {
-                        triggerWorkflowDispatch(resolvedRepo, githubPat)
-                    }
-                    if (dispatchRes.isFailure) {
-                        appendLog("Workflow dispatch notice: ${dispatchRes.exceptionOrNull()?.message}")
-                    } else {
-                        appendLog("GitHub Actions workflow dispatched.")
-                    }
-                }
-
-                appendLog("Waiting for GitHub Actions run status...")
-                repeat(18) { poll ->
-                    delay(5000)
-                    val runRes = withContext(Dispatchers.IO) {
-                        fetchLatestActionsRunAndLogs(resolvedRepo, githubPat)
-                    }
-                    if (runRes.isSuccess) {
-                        val (runInfo, lines) = runRes.getOrThrow()
-                        latestRun = runInfo
-                        if (lines.isNotEmpty()) {
-                            logLines.clear()
-                            logLines.addAll(lines)
-                        }
-                        if (runInfo != null && runInfo.status.equals("completed", ignoreCase = true)) {
-                            appendLog("Workflow finished with conclusion: ${runInfo.conclusion}")
-                            isBuilding = false
-                            return@launch
-                        }
-                    } else if (poll == 0) {
-                        appendLog("Polling Actions: ${runRes.exceptionOrNull()?.message}")
-                    }
-                }
-                appendLog("Stopped auto-polling; tap Refresh Logs to check continued progress.")
-            } finally {
-                isBuilding = false
+                snackbarHostState.showSnackbar(message)
+            } catch (_: Throwable) {
             }
         }
     }
 
-    fun downloadLatestApk() {
-        val cleanedRepo = projectRepo.trim()
-        if (!cleanedRepo.contains("/")) {
-            scope.launch { snackbarHostState.showSnackbar("Select a valid owner/repo first.") }
-            return
+    fun persistProjects() {
+        val saved = store.saveProjects(projects.toList())
+        if (!saved) {
+            addLog(LogLevel.WARN, "Could not persist projects to SharedPreferences.")
         }
-        isDownloadingApk = true
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                downloadApkArtifact(context, cleanedRepo, githubPat, latestRun?.id)
-            }
-            isDownloadingApk = false
-            result.fold(
-                onSuccess = { message ->
-                    appendLog(message)
-                    snackbarHostState.showSnackbar(message)
-                },
-                onFailure = { err ->
-                    val fallbackUrl = latestRun?.htmlUrl ?: "https://github.com/$cleanedRepo/actions"
-                    appendLog("APK download failed: ${err.message}. Opening $fallbackUrl")
-                    snackbarHostState.showSnackbar(err.message ?: "Failed to download APK.")
-                    runCatching {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl))
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        )
-                    }
-                }
+    }
+
+    LaunchedEffect(Unit) {
+        try {
+            addLog(LogLevel.OK, "Minx AI Studio v$appVersion started cleanly.")
+            addLog(LogLevel.INFO, "Active model: $selectedModelId | Saved projects: ${projects.size}")
+            addLog(
+                if (geminiApiKey.isNotBlank()) LogLevel.OK else LogLevel.WARN,
+                if (geminiApiKey.isNotBlank()) "Gemini API key loaded from local storage." else "Gemini API key not configured yet. Open Settings to add it."
             )
+            if (githubToken.isNotBlank()) {
+                addLog(LogLevel.OK, "GitHub token loaded from local storage.")
+            }
+            initialSnapshot.warnings.forEach { warning ->
+                addLog(LogLevel.WARN, warning)
+            }
+            if (previousCrashBanner.isNotBlank()) {
+                addLog(LogLevel.WARN, "Previous session recorded a crash report (banner shown above).")
+            }
+        } catch (t: Throwable) {
+            lastErrorScreenText = formatThrowable("Initialization Log Error", t)
         }
     }
 
-    val colorScheme = darkColorScheme(
-        primary = themeAccent.primary,
-        onPrimary = Color(0xFF041018),
-        secondary = themeAccent.secondary,
-        onSecondary = Color(0xFF041018),
-        background = Color(0xFF070B14),
-        onBackground = Color(0xFFE6EDF7),
-        surface = Color(0xFF0E1525),
-        onSurface = Color(0xFFE6EDF7),
-        surfaceVariant = Color(0xFF17223B),
-        onSurfaceVariant = Color(0xFFA7B7D3),
-        outline = Color(0xFF2B3A5C)
-    )
+    MaterialTheme(colorScheme = StudioDarkColorScheme) {
+        val caughtError = lastErrorScreenText
+        if (caughtError != null) {
+            ErrorFallbackComposable(
+                errorText = caughtError,
+                onCopy = {
+                    copyToClipboard(context, "Minx Error", caughtError)
+                },
+                onDismiss = { lastErrorScreenText = null },
+                onOpenNativeFallback = { onFatalError(caughtError) }
+            )
+            return@MaterialTheme
+        }
 
-    MaterialTheme(colorScheme = colorScheme) {
         Scaffold(
-            modifier = Modifier.fillMaxSize(),
-            containerColor = MaterialTheme.colorScheme.background,
-            snackbarHost = { SnackbarHost(snackbarHostState) },
+            containerColor = StudioColors.Background,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             topBar = {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Text(
-                                text = "Minx AI Studio",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 18.sp
-                            )
-                            Text(
-                                text = projectRepo.ifBlank { "No project selected" },
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        titleContentColor = MaterialTheme.colorScheme.onSurface
-                    )
+                StudioTopHeader(
+                    activeTab = activeTab,
+                    selectedModelId = selectedModelId,
+                    hasGeminiKey = geminiApiKey.isNotBlank(),
+                    isBuilding = isBuilding
                 )
             },
             bottomBar = {
-                NavigationBar(
-                    containerColor = MaterialTheme.colorScheme.surface
-                ) {
+                NavigationBar(containerColor = StudioColors.Surface) {
                     StudioTab.entries.forEach { tab ->
+                        val selected = activeTab == tab
                         NavigationBarItem(
-                            selected = currentTab == tab,
-                            onClick = {
-                                currentTab = tab
-                                if (tab == StudioTab.PROJECTS && repos.isEmpty() && githubPat.isNotBlank() && !isFetchingRepos) {
-                                    scope.launch { refreshRepos() }
-                                } else if (tab == StudioTab.LIVE && logLines.isEmpty() && projectRepo.contains("/") && !isFetchingLogs) {
-                                    scope.launch { refreshLiveLogs(projectRepo) }
-                                }
-                            },
+                            selected = selected,
+                            onClick = { activeTab = tab },
                             icon = {
                                 Box(
                                     modifier = Modifier
-                                        .size(10.dp)
-                                        .clip(CircleShape)
+                                        .size(26.dp)
+                                        .clip(RoundedCornerShape(8.dp))
                                         .background(
-                                            if (currentTab == tab) MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                            if (selected) StudioColors.Primary.copy(alpha = 0.2f)
+                                            else Color.Transparent
                                         )
-                                )
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (selected) StudioColors.Primary.copy(alpha = 0.7f)
+                                            else StudioColors.Border,
+                                            shape = RoundedCornerShape(8.dp)
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = tab.badge,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (selected) StudioColors.Primary else StudioColors.TextSecondary
+                                    )
+                                }
                             },
-                            label = { Text(tab.label) }
+                            label = {
+                                Text(
+                                    text = tab.label,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1
+                                )
+                            }
                         )
                     }
                 }
             }
         ) { innerPadding ->
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
+                    .background(StudioColors.Background)
             ) {
-                when (currentTab) {
-                    StudioTab.BUILD -> BuildTabContent(
-                        projectRepo = projectRepo,
-                        onProjectRepoChange = {
-                            projectRepo = it
-                            studioPrefs.selectedRepo = it
+                if (previousCrashBanner.isNotBlank()) {
+                    PreviousCrashBanner(
+                        crashText = previousCrashBanner,
+                        onCopy = {
+                            val ok = copyToClipboard(context, "Last Crash", previousCrashBanner)
+                            showNotice(if (ok) "Crash report copied" else "Copy failed")
                         },
-                        repos = repos,
-                        promptText = promptText,
-                        onPromptChange = {
-                            promptText = it
-                            studioPrefs.lastPrompt = it
-                        },
-                        selectedTarget = selectedTarget,
-                        onTargetSelect = {
-                            selectedTarget = it
-                            studioPrefs.selectedTarget = it
-                        },
-                        isBuilding = isBuilding,
-                        onStartBuild = { startRealBuild() }
+                        onDismiss = {
+                            previousCrashBanner = ""
+                            store.clearLastCrash()
+                        }
                     )
+                }
 
-                    StudioTab.PROJECTS -> ProjectsTabContent(
-                        repos = repos,
-                        isLoading = isFetchingRepos,
-                        errorMessage = reposError,
-                        selectedRepo = projectRepo,
-                        onRefresh = { scope.launch { refreshRepos() } },
-                        onUpdateRepo = { repo ->
-                            projectRepo = repo.fullName
-                            studioPrefs.selectedRepo = repo.fullName
-                            currentTab = StudioTab.BUILD
+                when (activeTab) {
+                    StudioTab.BUILD -> BuildTabScreen(
+                        projectName = projectNameInput,
+                        onProjectNameChange = { projectNameInput = it },
+                        prompt = promptInput,
+                        onPromptChange = { promptInput = it },
+                        selectedPlatform = selectedPlatform,
+                        onPlatformSelect = { selectedPlatform = it },
+                        selectedModelId = selectedModelId,
+                        onModelSelect = { modelId ->
+                            selectedModelId = modelId
+                            store.saveSettings(geminiApiKey, githubToken, modelId)
+                            addLog(LogLevel.INFO, "Switched model to $modelId")
                         },
-                        onViewLogs = { repo ->
-                            projectRepo = repo.fullName
-                            studioPrefs.selectedRepo = repo.fullName
-                            currentTab = StudioTab.LIVE
-                            scope.launch { refreshLiveLogs(repo.fullName) }
+                        hasGeminiKey = geminiApiKey.isNotBlank(),
+                        isBuilding = isBuilding,
+                        latestOutputTitle = latestOutputTitle,
+                        latestOutput = latestOutput,
+                        onOpenSettings = { activeTab = StudioTab.SETTINGS },
+                        onOpenLive = { activeTab = StudioTab.LIVE },
+                        onClearOutput = {
+                            latestOutput = ""
+                            latestOutputTitle = ""
+                        },
+                        onCopyOutput = {
+                            val ok = copyToClipboard(context, "Gemini Output", latestOutput)
+                            showNotice(if (ok) "Output copied" else "Copy failed")
+                        },
+                        onBuildClick = {
+                            if (isBuilding) return@BuildTabScreen
+                            val trimmedPrompt = promptInput.trim()
+                            if (trimmedPrompt.isEmpty()) {
+                                showNotice("Enter a build prompt first.")
+                                return@BuildTabScreen
+                            }
+                            if (geminiApiKey.isBlank()) {
+                                addLog(LogLevel.WARN, "Build blocked: Gemini API key is missing.")
+                                showNotice("Add your Gemini API key in Settings first.")
+                                activeTab = StudioTab.SETTINGS
+                                return@BuildTabScreen
+                            }
+
+                            val finalName = deriveProjectName(projectNameInput, trimmedPrompt)
+                            val modelToUse = selectedModelId
+                            val platformToUse = selectedPlatform
+                            isBuilding = true
+                            addLog(LogLevel.NET, "Calling $modelToUse for '$finalName' ($platformToUse)...")
+
+                            scope.launch {
+                                try {
+                                    val result = StudioNetwork.generateWithGemini(
+                                        apiKey = geminiApiKey,
+                                        modelId = modelToUse,
+                                        projectName = finalName,
+                                        platform = platformToUse,
+                                        prompt = trimmedPrompt
+                                    )
+                                    if (result.success) {
+                                        latestOutputTitle = "$finalName ($modelToUse)"
+                                        latestOutput = result.body
+                                        val newProject = SavedProject(
+                                            id = "proj_${System.currentTimeMillis()}",
+                                            name = finalName,
+                                            prompt = trimmedPrompt,
+                                            platform = platformToUse,
+                                            modelId = modelToUse,
+                                            status = "Built",
+                                            updatedAt = formatDateNow(),
+                                            output = result.body
+                                        )
+                                        projects.add(0, newProject)
+                                        persistProjects()
+                                        addLog(LogLevel.OK, "Build succeeded (HTTP ${result.statusCode}). Saved '$finalName'.")
+                                        showNotice("Build complete & saved to Projects.")
+                                    } else {
+                                        val err = result.errorMessage.ifBlank { "Unknown Gemini error" }
+                                        latestOutputTitle = "Build Failed"
+                                        latestOutput = err
+                                        addLog(LogLevel.ERROR, "Gemini build failed: $err")
+                                        showNotice("Build failed. Check Live logs.")
+                                    }
+                                } catch (t: Throwable) {
+                                    val msg = formatThrowable("Build coroutine error", t)
+                                    addLog(LogLevel.ERROR, t.message ?: t.javaClass.simpleName)
+                                    lastErrorScreenText = msg
+                                } finally {
+                                    isBuilding = false
+                                }
+                            }
                         }
                     )
 
-                    StudioTab.LIVE -> LiveTabContent(
-                        repo = projectRepo,
-                        activeModel = activeModel,
-                        onToggleModel = {
-                            if (!isBuilding) {
-                                activeModel = if (activeModel == "gemini-4-hydrogen") "gemini-4-helium" else "gemini-4-hydrogen"
-                                studioPrefs.activeModel = activeModel
-                            }
+                    StudioTab.PROJECTS -> ProjectsTabScreen(
+                        projects = projects,
+                        onNewBuild = { activeTab = StudioTab.BUILD },
+                        onLoadInBuild = { project ->
+                            projectNameInput = project.name
+                            promptInput = project.prompt
+                            selectedPlatform = if (project.platform in PLATFORM_OPTIONS) project.platform else PLATFORM_OPTIONS.first()
+                            selectedModelId = GEMINI_MODELS.firstOrNull { it.id == project.modelId }?.id ?: GEMINI_MODELS.first().id
+                            latestOutputTitle = "${project.name} (${project.modelId})"
+                            latestOutput = project.output
+                            activeTab = StudioTab.BUILD
+                            addLog(LogLevel.INFO, "Loaded project '${project.name}' into Build tab.")
                         },
-                        retryCount = retryCount,
-                        latestRun = latestRun,
-                        logLines = logLines,
-                        isFetchingLogs = isFetchingLogs,
-                        isDownloadingApk = isDownloadingApk,
-                        onRefreshLogs = { scope.launch { refreshLiveLogs(projectRepo) } },
-                        onDownloadApk = { downloadLatestApk() }
+                        onCopyProject = { project ->
+                            val ok = copyToClipboard(context, project.name, project.output.ifBlank { project.prompt })
+                            showNotice(if (ok) "Copied '${project.name}'" else "Copy failed")
+                        },
+                        onDeleteProject = { project ->
+                            projects.removeAll { it.id == project.id }
+                            persistProjects()
+                            addLog(LogLevel.INFO, "Deleted project '${project.name}'.")
+                            showNotice("Project deleted")
+                        }
                     )
 
-                    StudioTab.SETTINGS -> SettingsTabContent(
-                        geminiApiKey = geminiApiKey,
-                        githubPat = githubPat,
-                        selectedTheme = themeAccent,
-                        onSaveKeys = { newGemini, newPat ->
-                            geminiApiKey = newGemini.trim()
-                            githubPat = newPat.trim()
-                            studioPrefs.geminiApiKey = geminiApiKey
-                            studioPrefs.githubPat = githubPat
-                            scope.launch {
-                                snackbarHostState.showSnackbar("API key and GitHub PAT saved.")
+                    StudioTab.LIVE -> LiveTabScreen(
+                        logs = logs,
+                        onClearLogs = {
+                            logs.clear()
+                            addLog(LogLevel.INFO, "Console cleared.")
+                        },
+                        onCopyLogs = {
+                            val text = logs.reversed().joinToString("\n") { entry ->
+                                "[${entry.timestamp}] [${entry.level.tag}] ${entry.message}"
+                            }
+                            val ok = copyToClipboard(context, "Minx Live Logs", text)
+                            showNotice(if (ok) "Logs copied" else "Copy failed")
+                        },
+                        onPingLog = {
+                            addLog(LogLevel.OK, "Console check OK (${projects.size} projects, model=$selectedModelId).")
+                        }
+                    )
+
+                    StudioTab.SETTINGS -> SettingsTabScreen(
+                        savedGeminiKey = geminiApiKey,
+                        savedGithubToken = githubToken,
+                        selectedModelId = selectedModelId,
+                        appVersion = appVersion,
+                        projectCount = projects.size,
+                        warningsCount = initialSnapshot.warnings.size,
+                        onSaveSettings = { newGeminiKey, newGithubToken, newModelId ->
+                            val ok = store.saveSettings(newGeminiKey, newGithubToken, newModelId)
+                            if (ok) {
+                                geminiApiKey = newGeminiKey.trim()
+                                githubToken = newGithubToken.trim()
+                                selectedModelId = GEMINI_MODELS.firstOrNull { it.id == newModelId }?.id ?: GEMINI_MODELS.first().id
+                                addLog(LogLevel.OK, "Settings saved safely (model=$selectedModelId).")
+                                showNotice("Settings saved")
+                            } else {
+                                addLog(LogLevel.ERROR, "Failed to save settings to SharedPreferences.")
+                                showNotice("Failed to save settings")
                             }
                         },
-                        onSelectTheme = { accent ->
-                            themeAccent = accent
-                            studioPrefs.themeAccent = accent
+                        onClearKeys = {
+                            val ok = store.clearSecrets()
+                            if (ok) {
+                                geminiApiKey = ""
+                                githubToken = ""
+                                addLog(LogLevel.WARN, "Cleared stored Gemini key and GitHub token.")
+                                showNotice("Saved tokens cleared")
+                            } else {
+                                showNotice("Could not clear tokens")
+                            }
+                        },
+                        onTestGeminiKey = { keyToTest, onResult ->
+                            if (keyToTest.isBlank()) {
+                                onResult("Enter a Gemini API key first.", false)
+                                return@SettingsTabScreen
+                            }
+                            addLog(LogLevel.NET, "Testing Gemini API key...")
+                            scope.launch {
+                                val res = StudioNetwork.testGeminiKey(keyToTest)
+                                if (res.success) {
+                                    addLog(LogLevel.OK, res.body)
+                                    onResult(res.body, true)
+                                } else {
+                                    val err = res.errorMessage.ifBlank { "Key test failed" }
+                                    addLog(LogLevel.ERROR, "Gemini test failed: $err")
+                                    onResult(err, false)
+                                }
+                            }
+                        },
+                        onTestGitHubToken = { tokenToTest, onResult ->
+                            if (tokenToTest.isBlank()) {
+                                onResult("Enter a GitHub token (PAT) first.", false)
+                                return@SettingsTabScreen
+                            }
+                            addLog(LogLevel.NET, "Testing GitHub token...")
+                            scope.launch {
+                                val res = StudioNetwork.testGitHubToken(tokenToTest)
+                                if (res.success) {
+                                    addLog(LogLevel.OK, res.body)
+                                    onResult(res.body, true)
+                                } else {
+                                    val err = res.errorMessage.ifBlank { "Token test failed" }
+                                    addLog(LogLevel.ERROR, "GitHub test failed: $err")
+                                    onResult(err, false)
+                                }
+                            }
                         }
                     )
                 }
@@ -628,142 +1114,398 @@ private fun MinxStudioRoot() {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun BuildTabContent(
-    projectRepo: String,
-    onProjectRepoChange: (String) -> Unit,
-    repos: List<GitHubRepo>,
-    promptText: String,
+private fun StudioTopHeader(
+    activeTab: StudioTab,
+    selectedModelId: String,
+    hasGeminiKey: Boolean,
+    isBuilding: Boolean
+) {
+    Surface(color = StudioColors.Surface) {
+        Column(modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(StudioColors.Primary.copy(alpha = 0.16f))
+                        .border(1.dp, StudioColors.Primary.copy(alpha = 0.65f), RoundedCornerShape(10.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "M",
+                        color = StudioColors.Primary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Minx AI Studio",
+                        color = StudioColors.TextPrimary,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${activeTab.label}  •  $selectedModelId",
+                        color = StudioColors.TextSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(StudioColors.SurfaceElevated)
+                        .border(
+                            1.dp,
+                            if (hasGeminiKey) StudioColors.Success.copy(alpha = 0.55f)
+                            else StudioColors.Warning.copy(alpha = 0.55f),
+                            RoundedCornerShape(20.dp)
+                        )
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    isBuilding -> StudioColors.Primary
+                                    hasGeminiKey -> StudioColors.Success
+                                    else -> StudioColors.Warning
+                                }
+                            )
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = when {
+                            isBuilding -> "Running"
+                            hasGeminiKey -> "Gemini Ready"
+                            else -> "No Key"
+                        },
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = StudioColors.TextPrimary
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(StudioColors.Border)
+            )
+        }
+    }
+}
+
+@Composable
+private fun PreviousCrashBanner(
+    crashText: String,
+    onCopy: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF2B1420)),
+        border = BorderStroke(1.dp, StudioColors.Error.copy(alpha = 0.65f))
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(
+                text = "Previous Crash Captured",
+                color = StudioColors.Error,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.sp
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = crashText.take(260),
+                color = StudioColors.TextPrimary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(onClick = onCopy) { Text("Copy") }
+                TextButton(onClick = onDismiss) { Text("Dismiss") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BuildTabScreen(
+    projectName: String,
+    onProjectNameChange: (String) -> Unit,
+    prompt: String,
     onPromptChange: (String) -> Unit,
-    selectedTarget: String,
-    onTargetSelect: (String) -> Unit,
+    selectedPlatform: String,
+    onPlatformSelect: (String) -> Unit,
+    selectedModelId: String,
+    onModelSelect: (String) -> Unit,
+    hasGeminiKey: Boolean,
     isBuilding: Boolean,
-    onStartBuild: () -> Unit
+    latestOutputTitle: String,
+    latestOutput: String,
+    onOpenSettings: () -> Unit,
+    onOpenLive: () -> Unit,
+    onClearOutput: () -> Unit,
+    onCopyOutput: () -> Unit,
+    onBuildClick: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(
-            text = "Project Name / Repository",
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 14.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        OutlinedTextField(
-            value = projectRepo,
-            onValueChange = onProjectRepoChange,
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            label = { Text("owner/repo or new project name") },
-            placeholder = { Text("ryzensmp99/Minx-AI-Studio") }
-        )
-
-        if (repos.isNotEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+        if (!hasGeminiKey) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF251E10)),
+                border = BorderStroke(1.dp, StudioColors.Warning.copy(alpha = 0.6f))
             ) {
-                repos.take(12).forEach { repo ->
-                    FilterChip(
-                        selected = projectRepo.equals(repo.fullName, ignoreCase = true),
-                        onClick = { onProjectRepoChange(repo.fullName) },
-                        label = { Text(repo.name) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
-                            selectedLabelColor = MaterialTheme.colorScheme.primary
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Gemini API Key Required",
+                            color = StudioColors.Warning,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp
                         )
-                    )
+                        Text(
+                            text = "Save your key in Settings to run real Gemini builds.",
+                            color = StudioColors.TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(onClick = onOpenSettings) {
+                        Text("Settings")
+                    }
                 }
             }
         }
 
-        Text(
-            text = "Target Platform",
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 14.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        FlowRow(
+        Card(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = StudioColors.Surface),
+            border = BorderStroke(1.dp, StudioColors.Border)
         ) {
-            TARGET_OPTIONS.forEach { target ->
-                FilterChip(
-                    selected = selectedTarget == target,
-                    onClick = { onTargetSelect(target) },
-                    label = { Text(target) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
-                        selectedLabelColor = MaterialTheme.colorScheme.primary
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Build with Gemini",
+                    color = StudioColors.TextPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+
+                OutlinedTextField(
+                    value = projectName,
+                    onValueChange = onProjectNameChange,
+                    label = { Text("Project name (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text(
+                    text = "Platform",
+                    color = StudioColors.TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PLATFORM_OPTIONS.forEach { platform ->
+                        SelectablePill(
+                            label = platform,
+                            selected = selectedPlatform == platform,
+                            onClick = { onPlatformSelect(platform) }
+                        )
+                    }
+                }
+
+                Text(
+                    text = "Gemini Model",
+                    color = StudioColors.TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    GEMINI_MODELS.forEach { model ->
+                        SelectablePill(
+                            label = model.label,
+                            selected = selectedModelId == model.id,
+                            onClick = { onModelSelect(model.id) }
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = prompt,
+                    onValueChange = onPromptChange,
+                    label = { Text("Describe what you want to build") },
+                    placeholder = { Text("Example: Expense tracker app in Kotlin Compose with charts") },
+                    maxLines = 10,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(132.dp)
+                )
+
+                Text(
+                    text = "Quick ideas",
+                    color = StudioColors.TextSecondary,
+                    fontSize = 11.sp
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    QUICK_PROMPTS.forEach { idea ->
+                        SelectablePill(
+                            label = idea.take(32) + if (idea.length > 32) "..." else "",
+                            selected = false,
+                            onClick = { onPromptChange(idea) }
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = onBuildClick,
+                    enabled = !isBuilding,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = StudioColors.Primary,
+                        contentColor = StudioColors.OnPrimary
                     )
-                )
+                ) {
+                    if (isBuilding) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = StudioColors.OnPrimary
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text("Building with Gemini...", fontWeight = FontWeight.SemiBold)
+                    } else {
+                        Text("Build with Gemini", fontWeight = FontWeight.Bold)
+                    }
+                }
             }
         }
 
-        Text(
-            text = "Build Prompt",
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 14.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        OutlinedTextField(
-            value = promptText,
-            onValueChange = onPromptChange,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(170.dp),
-            label = { Text("Prompt") },
-            placeholder = { Text("Describe the feature, fix, mod, plugin, script, or launcher to build...") }
-        )
-
-        Button(
-            onClick = onStartBuild,
-            enabled = !isBuilding,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary
-            ),
-            shape = RoundedCornerShape(12.dp)
-        ) {
-            if (isBuilding) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(18.dp),
-                    strokeWidth = 2.dp,
-                    color = MaterialTheme.colorScheme.onPrimary
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Text("Building...", fontWeight = FontWeight.Bold)
-            } else {
-                Text("Start Build", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        if (latestOutput.isNotBlank()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = StudioColors.Surface),
+                border = BorderStroke(1.dp, StudioColors.Border)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = latestOutputTitle.ifBlank { "Gemini Output" },
+                        color = StudioColors.Primary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onCopyOutput) { Text("Copy") }
+                        OutlinedButton(onClick = onOpenLive) { Text("Logs") }
+                        TextButton(onClick = onClearOutput) { Text("Clear") }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(StudioColors.Terminal)
+                            .border(1.dp, StudioColors.Border, RoundedCornerShape(10.dp))
+                            .padding(12.dp)
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                text = latestOutput,
+                                color = StudioColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                lineHeight = 18.sp
+                            )
+                        }
+                    }
+                }
             }
         }
+
+        Spacer(modifier = Modifier.height(12.dp))
     }
 }
 
 @Composable
-private fun ProjectsTabContent(
-    repos: List<GitHubRepo>,
-    isLoading: Boolean,
-    errorMessage: String?,
-    selectedRepo: String,
-    onRefresh: () -> Unit,
-    onUpdateRepo: (GitHubRepo) -> Unit,
-    onViewLogs: (GitHubRepo) -> Unit
+private fun ProjectsTabScreen(
+    projects: List<SavedProject>,
+    onNewBuild: () -> Unit,
+    onLoadInBuild: (SavedProject) -> Unit,
+    onCopyProject: (SavedProject) -> Unit,
+    onDeleteProject: (SavedProject) -> Unit
 ) {
+    var searchQuery by remember { mutableStateOf("") }
+    var expandedId by remember { mutableStateOf<String?>(null) }
+
+    val filtered = remember(projects, searchQuery) {
+        val q = searchQuery.trim().lowercase(Locale.US)
+        if (q.isEmpty()) projects
+        else projects.filter {
+            it.name.lowercase(Locale.US).contains(q) ||
+                it.platform.lowercase(Locale.US).contains(q) ||
+                it.prompt.lowercase(Locale.US).contains(q)
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -772,44 +1514,71 @@ private fun ProjectsTabContent(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "GitHub Repositories (${repos.size})",
-                fontWeight = FontWeight.Bold,
-                fontSize = 16.sp
-            )
-            OutlinedButton(onClick = onRefresh, enabled = !isLoading) {
-                Text(if (isLoading) "Loading..." else "Refresh")
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Saved Projects",
+                    color = StudioColors.TextPrimary,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "${projects.size} stored locally",
+                    color = StudioColors.TextSecondary,
+                    fontSize = 12.sp
+                )
             }
-        }
-
-        if (!errorMessage.isNullOrBlank()) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                modifier = Modifier.fillMaxWidth()
+            Button(
+                onClick = onNewBuild,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = StudioColors.Primary,
+                    contentColor = StudioColors.OnPrimary
+                )
             ) {
-                Text(
-                    text = errorMessage,
-                    modifier = Modifier.padding(14.dp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 13.sp
-                )
+                Text("+ New")
             }
         }
 
-        if (isLoading && repos.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
-            }
-        } else if (repos.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    text = "No repositories loaded. Tap Refresh after saving your GitHub PAT in Settings.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 14.sp
-                )
+        if (projects.isNotEmpty()) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                label = { Text("Search projects") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        if (filtered.isEmpty()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = StudioColors.Surface),
+                border = BorderStroke(1.dp, StudioColors.Border)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = if (projects.isEmpty()) "No projects yet" else "No matching projects",
+                        color = StudioColors.TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp
+                    )
+                    Text(
+                        text = "Run a Gemini build in the Build tab and it will appear here automatically.",
+                        color = StudioColors.TextSecondary,
+                        fontSize = 13.sp
+                    )
+                    OutlinedButton(onClick = onNewBuild) {
+                        Text("Open Build Tab")
+                    }
+                }
             }
         } else {
             LazyColumn(
@@ -817,18 +1586,13 @@ private fun ProjectsTabContent(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 16.dp)
             ) {
-                items(repos, key = { it.fullName }) { repo ->
-                    val isSelected = selectedRepo.equals(repo.fullName, ignoreCase = true)
+                items(items = filtered, key = { it.id }) { project ->
+                    val isExpanded = expandedId == project.id
                     Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(
-                                width = if (isSelected) 1.5.dp else 1.dp,
-                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                                shape = RoundedCornerShape(12.dp)
-                            ),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        shape = RoundedCornerShape(12.dp)
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = StudioColors.Surface),
+                        border = BorderStroke(1.dp, StudioColors.Border)
                     ) {
                         Column(
                             modifier = Modifier.padding(14.dp),
@@ -836,56 +1600,86 @@ private fun ProjectsTabContent(
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = repo.fullName,
-                                    fontWeight = FontWeight.Bold,
+                                    text = project.name,
+                                    color = StudioColors.TextPrimary,
                                     fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.weight(1f),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = if (repo.isPrivate) "Private" else "Public",
-                                    fontSize = 11.sp,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(StudioColors.Primary.copy(alpha = 0.16f))
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = project.platform,
+                                        color = StudioColors.Primary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
                             }
 
-                            if (repo.description.isNotBlank()) {
+                            Text(
+                                text = "${project.modelId}  •  ${project.status}  •  ${project.updatedAt}",
+                                color = StudioColors.TextSecondary,
+                                fontSize = 11.sp
+                            )
+
+                            if (project.prompt.isNotBlank()) {
                                 Text(
-                                    text = repo.description,
-                                    fontSize = 13.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
+                                    text = project.prompt,
+                                    color = StudioColors.TextPrimary,
+                                    fontSize = 12.sp,
+                                    maxLines = if (isExpanded) 12 else 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
 
-                            Text(
-                                text = "${repo.language.ifBlank { "Unknown" }} • branch: ${repo.defaultBranch} • updated ${repo.updatedAt.take(10)}",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            if (isExpanded && project.output.isNotBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(StudioColors.Terminal)
+                                        .border(1.dp, StudioColors.Border, RoundedCornerShape(10.dp))
+                                        .padding(10.dp)
+                                ) {
+                                    SelectionContainer {
+                                        Text(
+                                            text = project.output.take(4000),
+                                            color = StudioColors.TextPrimary,
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+                                }
+                            }
 
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Button(
-                                    onClick = { onUpdateRepo(repo) },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Update")
+                                OutlinedButton(onClick = { onLoadInBuild(project) }) {
+                                    Text("Load")
                                 }
-                                OutlinedButton(
-                                    onClick = { onViewLogs(repo) },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Live Logs")
+                                OutlinedButton(onClick = { expandedId = if (isExpanded) null else project.id }) {
+                                    Text(if (isExpanded) "Hide" else "View")
+                                }
+                                OutlinedButton(onClick = { onCopyProject(project) }) {
+                                    Text("Copy")
+                                }
+                                TextButton(onClick = { onDeleteProject(project) }) {
+                                    Text("Delete", color = StudioColors.Error)
                                 }
                             }
                         }
@@ -897,21 +1691,20 @@ private fun ProjectsTabContent(
 }
 
 @Composable
-private fun LiveTabContent(
-    repo: String,
-    activeModel: String,
-    onToggleModel: () -> Unit,
-    retryCount: Int,
-    latestRun: WorkflowRunInfo?,
-    logLines: List<String>,
-    isFetchingLogs: Boolean,
-    isDownloadingApk: Boolean,
-    onRefreshLogs: () -> Unit,
-    onDownloadApk: () -> Unit
+private fun LiveTabScreen(
+    logs: List<LogEntry>,
+    onClearLogs: () -> Unit,
+    onCopyLogs: () -> Unit,
+    onPingLog: () -> Unit
 ) {
-    val scrollState = rememberScrollState()
-    LaunchedEffect(logLines.size) {
-        scrollState.animateScrollTo(scrollState.maxValue)
+    var filterTag by remember { mutableStateOf("ALL") }
+    val filteredLogs = remember(logs.size, filterTag) {
+        when (filterTag) {
+            "ERR" -> logs.filter { it.level == LogLevel.ERROR || it.level == LogLevel.WARN }
+            "OK" -> logs.filter { it.level == LogLevel.OK }
+            "NET" -> logs.filter { it.level == LogLevel.NET }
+            else -> logs
+        }
     }
 
     Column(
@@ -922,116 +1715,92 @@ private fun LiveTabContent(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Surface(
-                modifier = Modifier.clickable { onToggleModel() },
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
-            ) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = activeModel,
-                    color = MaterialTheme.colorScheme.primary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    text = "Live Console",
+                    color = StudioColors.TextPrimary,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "${logs.size} events captured",
+                    color = StudioColors.TextSecondary,
+                    fontSize = 12.sp
                 )
             }
-
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant
-            ) {
-                Text(
-                    text = "Retries: $retryCount",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                )
-            }
-
-            Spacer(modifier = Modifier.weight(1f))
-
-            if (latestRun != null) {
-                val statusColor = when (latestRun.conclusion.lowercase(Locale.US)) {
-                    "success" -> Color(0xFF10B981)
-                    "failure", "cancelled" -> Color(0xFFF43F5E)
-                    else -> MaterialTheme.colorScheme.primary
-                }
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = statusColor.copy(alpha = 0.18f)
-                ) {
-                    Text(
-                        text = latestRun.conclusion.ifBlank { latestRun.status },
-                        color = statusColor,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                    )
-                }
-            }
+            OutlinedButton(onClick = onPingLog) { Text("Ping") }
         }
 
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            OutlinedButton(
-                onClick = onRefreshLogs,
-                enabled = !isFetchingLogs,
-                modifier = Modifier.weight(1f)
-            ) {
-                Text(if (isFetchingLogs) "Refreshing..." else "Refresh Logs")
+            listOf("ALL", "OK", "NET", "ERR").forEach { tag ->
+                SelectablePill(
+                    label = tag,
+                    selected = filterTag == tag,
+                    onClick = { filterTag = tag }
+                )
             }
-            Button(
-                onClick = onDownloadApk,
-                enabled = !isDownloadingApk,
-                modifier = Modifier.weight(1f)
-            ) {
-                Text(if (isDownloadingApk) "Downloading..." else "Download APK")
-            }
+            Spacer(modifier = Modifier.width(6.dp))
+            TextButton(onClick = onCopyLogs) { Text("Copy") }
+            TextButton(onClick = onClearLogs) { Text("Clear", color = StudioColors.Error) }
         }
 
-        Text(
-            text = if (latestRun != null) "Run #${latestRun.id}: ${latestRun.name}" else "GitHub Actions Logs ($repo)",
-            fontSize = 12.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-
-        Box(
+        Card(
             modifier = Modifier
-                .fillMaxSize()
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color(0xFF04070E))
-                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
-                .padding(12.dp)
+                .fillMaxWidth()
+                .weight(1f),
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = StudioColors.Terminal),
+            border = BorderStroke(1.dp, StudioColors.Border)
         ) {
-            if (logLines.isEmpty()) {
-                Text(
-                    text = "No logs loaded yet. Tap Refresh Logs or run a build from the Build tab.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp
-                )
+            if (filteredLogs.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "No log entries for filter '$filterTag'.",
+                        color = StudioColors.TextSecondary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp
+                    )
+                }
             } else {
-                SelectionContainer {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(scrollState)
-                    ) {
-                        Text(
-                            text = logLines.joinToString("\n"),
-                            color = Color(0xFFD6E2F5),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            lineHeight = 18.sp
-                        )
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(items = filteredLogs, key = { it.id }) { entry ->
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = "${entry.timestamp} ",
+                                color = StudioColors.TextSecondary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp
+                            )
+                            Text(
+                                text = "[${entry.level.tag}] ",
+                                color = entry.level.color,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp
+                            )
+                            Text(
+                                text = entry.message,
+                                color = StudioColors.TextPrimary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                 }
             }
@@ -1039,553 +1808,349 @@ private fun LiveTabContent(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SettingsTabContent(
-    geminiApiKey: String,
-    githubPat: String,
-    selectedTheme: ThemeAccent,
-    onSaveKeys: (String, String) -> Unit,
-    onSelectTheme: (ThemeAccent) -> Unit
+private fun SettingsTabScreen(
+    savedGeminiKey: String,
+    savedGithubToken: String,
+    selectedModelId: String,
+    appVersion: String,
+    projectCount: Int,
+    warningsCount: Int,
+    onSaveSettings: (String, String, String) -> Unit,
+    onClearKeys: () -> Unit,
+    onTestGeminiKey: (String, (String, Boolean) -> Unit) -> Unit,
+    onTestGitHubToken: (String, (String, Boolean) -> Unit) -> Unit
 ) {
-    var geminiInput by remember(geminiApiKey) { mutableStateOf(geminiApiKey) }
-    var patInput by remember(githubPat) { mutableStateOf(githubPat) }
-    var showGemini by remember { mutableStateOf(false) }
-    var showPat by remember { mutableStateOf(false) }
+    var geminiInput by remember(savedGeminiKey) { mutableStateOf(savedGeminiKey) }
+    var githubInput by remember(savedGithubToken) { mutableStateOf(savedGithubToken) }
+    var modelDraft by remember(selectedModelId) { mutableStateOf(selectedModelId) }
+    var showGeminiKey by remember { mutableStateOf(false) }
+    var showGithubToken by remember { mutableStateOf(false) }
+    var geminiStatusText by remember { mutableStateOf("") }
+    var geminiStatusOk by remember { mutableStateOf(true) }
+    var githubStatusText by remember { mutableStateOf("") }
+    var githubStatusOk by remember { mutableStateOf(true) }
+    var testingGemini by remember { mutableStateOf(false) }
+    var testingGithub by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(
-            text = "API Credentials",
-            fontWeight = FontWeight.Bold,
-            fontSize = 16.sp
-        )
-
-        OutlinedTextField(
-            value = geminiInput,
-            onValueChange = { geminiInput = it },
+        Card(
             modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            label = { Text("Gemini API Key") },
-            placeholder = { Text("AIza...") },
-            visualTransformation = if (showGemini) VisualTransformation.None else PasswordVisualTransformation(),
-            trailingIcon = {
-                TextButton(onClick = { showGemini = !showGemini }) {
-                    Text(if (showGemini) "Hide" else "Show")
-                }
-            }
-        )
-
-        OutlinedTextField(
-            value = patInput,
-            onValueChange = { patInput = it },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            label = { Text("GitHub Personal Access Token (PAT)") },
-            placeholder = { Text("ghp_... or github_pat_...") },
-            visualTransformation = if (showPat) VisualTransformation.None else PasswordVisualTransformation(),
-            trailingIcon = {
-                TextButton(onClick = { showPat = !showPat }) {
-                    Text(if (showPat) "Hide" else "Show")
-                }
-            }
-        )
-
-        Button(
-            onClick = { onSaveKeys(geminiInput, patInput) },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp),
-            shape = RoundedCornerShape(12.dp)
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = StudioColors.Surface),
+            border = BorderStroke(1.dp, StudioColors.Border)
         ) {
-            Text("Save Credentials", fontWeight = FontWeight.Bold)
-        }
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "API Keys & Model",
+                    color = StudioColors.TextPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(MaterialTheme.colorScheme.outline)
-        )
+                Text(
+                    text = "Gemini API Key: ${maskSecret(savedGeminiKey)}",
+                    color = if (savedGeminiKey.isNotBlank()) StudioColors.Success else StudioColors.Warning,
+                    fontSize = 12.sp
+                )
+                OutlinedTextField(
+                    value = geminiInput,
+                    onValueChange = { geminiInput = it },
+                    label = { Text("Gemini API Key") },
+                    placeholder = { Text("AIza...") },
+                    singleLine = true,
+                    visualTransformation = if (showGeminiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { showGeminiKey = !showGeminiKey }) {
+                        Text(if (showGeminiKey) "Hide Key" else "Show Key")
+                    }
+                    OutlinedButton(
+                        enabled = !testingGemini,
+                        onClick = {
+                            testingGemini = true
+                            geminiStatusText = "Testing..."
+                            onTestGeminiKey(geminiInput) { msg, ok ->
+                                testingGemini = false
+                                geminiStatusText = msg
+                                geminiStatusOk = ok
+                            }
+                        }
+                    ) {
+                        Text(if (testingGemini) "Testing..." else "Test Gemini")
+                    }
+                }
+                if (geminiStatusText.isNotBlank()) {
+                    Text(
+                        text = geminiStatusText,
+                        color = if (geminiStatusOk) StudioColors.Success else StudioColors.Error,
+                        fontSize = 12.sp
+                    )
+                }
 
-        Text(
-            text = "Theme Color",
-            fontWeight = FontWeight.Bold,
-            fontSize = 16.sp
-        )
-
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            ThemeAccent.entries.forEach { accent ->
-                val isSelected = selectedTheme == accent
-                Row(
+                Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(MaterialTheme.colorScheme.surface)
-                        .border(
-                            width = if (isSelected) 2.dp else 1.dp,
-                            color = if (isSelected) accent.primary else MaterialTheme.colorScheme.outline,
-                            shape = RoundedCornerShape(12.dp)
-                        )
-                        .clickable { onSelectTheme(accent) }
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(StudioColors.Border)
+                )
+
+                Text(
+                    text = "GitHub Token (PAT): ${maskSecret(savedGithubToken)}",
+                    color = if (savedGithubToken.isNotBlank()) StudioColors.Success else StudioColors.TextSecondary,
+                    fontSize = 12.sp
+                )
+                OutlinedTextField(
+                    value = githubInput,
+                    onValueChange = { githubInput = it },
+                    label = { Text("GitHub Personal Access Token") },
+                    placeholder = { Text("ghp_... or github_pat_...") },
+                    singleLine = true,
+                    visualTransformation = if (showGithubToken) VisualTransformation.None else PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { showGithubToken = !showGithubToken }) {
+                        Text(if (showGithubToken) "Hide Token" else "Show Token")
+                    }
+                    OutlinedButton(
+                        enabled = !testingGithub,
+                        onClick = {
+                            testingGithub = true
+                            githubStatusText = "Testing..."
+                            onTestGitHubToken(githubInput) { msg, ok ->
+                                testingGithub = false
+                                githubStatusText = msg
+                                githubStatusOk = ok
+                            }
+                        }
+                    ) {
+                        Text(if (testingGithub) "Testing..." else "Test GitHub")
+                    }
+                }
+                if (githubStatusText.isNotBlank()) {
+                    Text(
+                        text = githubStatusText,
+                        color = if (githubStatusOk) StudioColors.Success else StudioColors.Error,
+                        fontSize = 12.sp
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(StudioColors.Border)
+                )
+
+                Text(
+                    text = "Default Gemini Model",
+                    color = StudioColors.TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    GEMINI_MODELS.forEach { model ->
+                        val selected = modelDraft == model.id
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (selected) StudioColors.Primary.copy(alpha = 0.14f)
+                                    else StudioColors.SurfaceElevated
+                                )
+                                .border(
+                                    1.dp,
+                                    if (selected) StudioColors.Primary else StudioColors.Border,
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable { modelDraft = model.id }
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = model.label,
+                                    color = StudioColors.TextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    text = "${model.id}  •  ${model.note}",
+                                    color = StudioColors.TextSecondary,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Text(
+                                text = if (selected) "Active" else "Select",
+                                color = if (selected) StudioColors.Primary else StudioColors.TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(16.dp)
-                            .clip(CircleShape)
-                            .background(accent.primary)
-                    )
-                    Text(
-                        text = accent.label,
-                        fontSize = 13.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                    )
-                }
-            }
-        }
-    }
-}
-
-private fun httpRequest(
-    urlString: String,
-    method: String = "GET",
-    headers: Map<String, String> = emptyMap(),
-    body: String? = null,
-    followRedirects: Boolean = true
-): Pair<Int, String> {
-    val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-        requestMethod = method
-        connectTimeout = 20000
-        readTimeout = 30000
-        instanceFollowRedirects = followRedirects
-        headers.forEach { (k, v) -> setRequestProperty(k, v) }
-        if (body != null) {
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-        }
-    }
-    val code = conn.responseCode
-    val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
-    val text = stream?.use { s ->
-        BufferedReader(InputStreamReader(s, Charsets.UTF_8)).readText()
-    } ?: ""
-    conn.disconnect()
-    return code to text
-}
-
-private fun githubHeaders(pat: String): Map<String, String> {
-    val map = mutableMapOf(
-        "Accept" to "application/vnd.github+json",
-        "User-Agent" to "MinxAIStudio-Android"
-    )
-    if (pat.isNotBlank()) {
-        map["Authorization"] = "Bearer $pat"
-    }
-    return map
-}
-
-private fun fetchGitHubRepos(pat: String): Result<List<GitHubRepo>> = runCatching {
-    val (code, body) = httpRequest(
-        urlString = "https://api.github.com/user/repos?sort=updated&per_page=50",
-        headers = githubHeaders(pat)
-    )
-    if (code !in 200..299) {
-        error("GitHub API error ($code): $body")
-    }
-    val arr = JSONArray(body)
-    buildList {
-        for (i in 0 until arr.length()) {
-            val obj = arr.getJSONObject(i)
-            add(
-                GitHubRepo(
-                    fullName = obj.optString("full_name"),
-                    name = obj.optString("name"),
-                    description = obj.optString("description", "").let { if (it == "null") "" else it },
-                    language = obj.optString("language", "").let { if (it == "null") "" else it },
-                    defaultBranch = obj.optString("default_branch", "main"),
-                    isPrivate = obj.optBoolean("private", false),
-                    updatedAt = obj.optString("updated_at", "")
-                )
-            )
-        }
-    }
-}
-
-private fun resolveOrCreateRepo(input: String, pat: String): Result<String> = runCatching {
-    val cleaned = input.trim()
-    if (cleaned.contains("/")) {
-        return@runCatching cleaned
-    }
-    val (userCode, userBody) = httpRequest(
-        urlString = "https://api.github.com/user",
-        headers = githubHeaders(pat)
-    )
-    if (userCode !in 200..299) {
-        error("Unable to resolve GitHub user ($userCode): $userBody")
-    }
-    val owner = JSONObject(userBody).getString("login")
-    val fullName = "$owner/$cleaned"
-    val (checkCode, _) = httpRequest(
-        urlString = "https://api.github.com/repos/$fullName",
-        headers = githubHeaders(pat)
-    )
-    if (checkCode == 404) {
-        val createPayload = JSONObject().apply {
-            put("name", cleaned)
-            put("auto_init", true)
-        }.toString()
-        val (createCode, createBody) = httpRequest(
-            urlString = "https://api.github.com/user/repos",
-            method = "POST",
-            headers = githubHeaders(pat),
-            body = createPayload
-        )
-        if (createCode !in 200..299) {
-            error("Failed creating repo '$fullName' ($createCode): $createBody")
-        }
-    }
-    fullName
-}
-
-private fun generateFilesWithGemini(
-    apiKey: String,
-    model: String,
-    repo: String,
-    target: String,
-    prompt: String
-): Result<List<GeneratedFile>> = runCatching {
-    val systemPrompt = """
-        You are a senior software engineer building for repository '$repo' targeting '$target'.
-        Return ONLY a valid JSON object with no markdown fences and no extra text:
-        {"files":[{"path":"relative/path/to/file","content":"complete file content"}]}
-    """.trimIndent()
-
-    val payload = JSONObject().apply {
-        put(
-            "contents",
-            JSONArray().put(
-                JSONObject().put(
-                    "parts",
-                    JSONArray().put(
-                        JSONObject().put("text", "$systemPrompt\n\nUser request:\n$prompt")
-                    )
-                )
-            )
-        )
-    }.toString()
-
-    val encodedModel = URLEncoder.encode(model, "UTF-8")
-    val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
-    val url = "https://generativelanguage.googleapis.com/v1beta/models/$encodedModel:generateContent?key=$encodedKey"
-    val (code, body) = httpRequest(urlString = url, method = "POST", body = payload)
-    if (code !in 200..299) {
-        val msg = runCatching {
-            JSONObject(body).getJSONObject("error").getString("message")
-        }.getOrDefault(body)
-        error("HTTP $code: $msg")
-    }
-
-    val root = JSONObject(body)
-    val candidates = root.optJSONArray("candidates") ?: error("No candidates in Gemini response.")
-    if (candidates.length() == 0) error("Empty candidates in Gemini response.")
-    val parts = candidates.getJSONObject(0).getJSONObject("content").getJSONArray("parts")
-    val rawText = buildString {
-        for (i in 0 until parts.length()) {
-            append(parts.getJSONObject(i).optString("text", ""))
-        }
-    }.trim()
-
-    val jsonStart = rawText.indexOf('{')
-    val jsonEnd = rawText.lastIndexOf('}')
-    if (jsonStart < 0 || jsonEnd <= jsonStart) {
-        error("Model output did not contain valid JSON.")
-    }
-    val parsed = JSONObject(rawText.substring(jsonStart, jsonEnd + 1))
-    val filesArr = parsed.getJSONArray("files")
-    buildList {
-        for (i in 0 until filesArr.length()) {
-            val f = filesArr.getJSONObject(i)
-            add(GeneratedFile(path = f.getString("path"), content = f.getString("content")))
-        }
-    }
-}
-
-private fun upsertGitHubFile(
-    repoFullName: String,
-    pat: String,
-    path: String,
-    content: String,
-    message: String
-): Result<Unit> = runCatching {
-    val cleanPath = path.trimStart('/')
-    val url = "https://api.github.com/repos/$repoFullName/contents/$cleanPath"
-    val (getCode, getBody) = httpRequest(urlString = url, headers = githubHeaders(pat))
-    val existingSha = if (getCode in 200..299) {
-        runCatching { JSONObject(getBody).optString("sha", "") }.getOrDefault("")
-    } else ""
-
-    val encodedContent = Base64.encodeToString(content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-    val bodyJson = JSONObject().apply {
-        put("message", message)
-        put("content", encodedContent)
-        if (existingSha.isNotBlank()) put("sha", existingSha)
-    }.toString()
-
-    val (putCode, putBody) = httpRequest(
-        urlString = url,
-        method = "PUT",
-        headers = githubHeaders(pat),
-        body = bodyJson
-    )
-    if (putCode !in 200..299) {
-        error("GitHub PUT $cleanPath failed ($putCode): $putBody")
-    }
-}
-
-private fun triggerWorkflowDispatch(repoFullName: String, pat: String): Result<Unit> = runCatching {
-    val (wfCode, wfBody) = httpRequest(
-        urlString = "https://api.github.com/repos/$repoFullName/actions/workflows",
-        headers = githubHeaders(pat)
-    )
-    if (wfCode !in 200..299) error("Unable to list workflows ($wfCode): $wfBody")
-    val workflows = JSONObject(wfBody).optJSONArray("workflows") ?: error("No workflows found.")
-    if (workflows.length() == 0) error("No GitHub Actions workflows found in $repoFullName.")
-    val workflowId = workflows.getJSONObject(0).getLong("id")
-
-    val (repoCode, repoBody) = httpRequest(
-        urlString = "https://api.github.com/repos/$repoFullName",
-        headers = githubHeaders(pat)
-    )
-    val defaultBranch = if (repoCode in 200..299) {
-        JSONObject(repoBody).optString("default_branch", "main")
-    } else "main"
-
-    val (dispCode, dispBody) = httpRequest(
-        urlString = "https://api.github.com/repos/$repoFullName/actions/workflows/$workflowId/dispatches",
-        method = "POST",
-        headers = githubHeaders(pat),
-        body = JSONObject().put("ref", defaultBranch).toString()
-    )
-    if (dispCode !in 200..299) {
-        error("Dispatch failed ($dispCode): $dispBody")
-    }
-}
-
-private fun fetchLatestActionsRunAndLogs(
-    repoFullName: String,
-    pat: String
-): Result<Pair<WorkflowRunInfo?, List<String>>> = runCatching {
-    val (runsCode, runsBody) = httpRequest(
-        urlString = "https://api.github.com/repos/$repoFullName/actions/runs?per_page=5",
-        headers = githubHeaders(pat)
-    )
-    if (runsCode !in 200..299) {
-        error("HTTP $runsCode: $runsBody")
-    }
-    val runs = JSONObject(runsBody).optJSONArray("workflow_runs") ?: JSONArray()
-    if (runs.length() == 0) {
-        return@runCatching null to listOf("No GitHub Actions runs found for $repoFullName.")
-    }
-    val runObj = runs.getJSONObject(0)
-    val runInfo = WorkflowRunInfo(
-        id = runObj.getLong("id"),
-        name = runObj.optString("name", "Workflow"),
-        status = runObj.optString("status", "unknown"),
-        conclusion = runObj.optString("conclusion", "").let { if (it == "null") "" else it },
-        htmlUrl = runObj.optString("html_url", ""),
-        createdAt = runObj.optString("created_at", "")
-    )
-
-    val lines = mutableListOf<String>()
-    lines.add("=== Run #${runInfo.id} | ${runInfo.name} | ${runInfo.status} ${runInfo.conclusion} ===")
-
-    val (jobsCode, jobsBody) = httpRequest(
-        urlString = "https://api.github.com/repos/$repoFullName/actions/runs/${runInfo.id}/jobs",
-        headers = githubHeaders(pat)
-    )
-    if (jobsCode in 200..299) {
-        val jobs = JSONObject(jobsBody).optJSONArray("jobs") ?: JSONArray()
-        for (j in 0 until jobs.length()) {
-            val jobObj = jobs.getJSONObject(j)
-            val jobId = jobObj.getLong("id")
-            val jobName = jobObj.optString("name", "Job")
-            val jobStatus = jobObj.optString("status", "")
-            val jobConclusion = jobObj.optString("conclusion", "").let { if (it == "null") "" else it }
-            lines.add("")
-            lines.add("--- Job: $jobName [$jobStatus${if (jobConclusion.isNotBlank()) " / $jobConclusion" else ""}] ---")
-
-            val steps = jobObj.optJSONArray("steps") ?: JSONArray()
-            for (s in 0 until steps.length()) {
-                val step = steps.getJSONObject(s)
-                val sName = step.optString("name", "Step")
-                val sConc = step.optString("conclusion", "").let { if (it == "null") step.optString("status", "") else it }
-                lines.add("  [$sConc] $sName")
-            }
-
-            if (pat.isNotBlank() && jobStatus.equals("completed", ignoreCase = true)) {
-                val logFetch = runCatching {
-                    downloadTextFollowingRedirect(
-                        "https://api.github.com/repos/$repoFullName/actions/jobs/$jobId/logs",
-                        githubHeaders(pat)
-                    )
-                }.getOrNull()
-                if (!logFetch.isNullOrBlank()) {
-                    lines.add("  --- Job Log Tail ---")
-                    logFetch.lineSequence().toList().takeLast(60).forEach { l ->
-                        lines.add("  $l")
+                    Button(
+                        onClick = { onSaveSettings(geminiInput, githubInput, modelDraft) },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = StudioColors.Primary,
+                            contentColor = StudioColors.OnPrimary
+                        )
+                    ) {
+                        Text("Save Settings", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            geminiInput = ""
+                            githubInput = ""
+                            geminiStatusText = ""
+                            githubStatusText = ""
+                            onClearKeys()
+                        }
+                    ) {
+                        Text("Clear", color = StudioColors.Error)
                     }
                 }
             }
         }
-    }
-    runInfo to lines
-}
 
-private fun downloadTextFollowingRedirect(urlString: String, headers: Map<String, String>): String? {
-    val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-        requestMethod = "GET"
-        connectTimeout = 15000
-        readTimeout = 20000
-        instanceFollowRedirects = false
-        headers.forEach { (k, v) -> setRequestProperty(k, v) }
-    }
-    val code = conn.responseCode
-    val result = if (code in 300..399) {
-        val location = conn.getHeaderField("Location")
-        conn.disconnect()
-        if (location.isNullOrBlank()) null
-        else httpRequest(urlString = location, method = "GET", followRedirects = true).second
-    } else if (code in 200..299) {
-        val text = conn.inputStream.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }
-        conn.disconnect()
-        text
-    } else {
-        conn.disconnect()
-        null
-    }
-    return result
-}
-
-private fun downloadApkArtifact(
-    context: Context,
-    repoFullName: String,
-    pat: String,
-    preferredRunId: Long?
-): Result<String> = runCatching {
-    if (pat.isBlank()) {
-        error("GitHub PAT required to download Actions APK artifact.")
-    }
-    val runId = preferredRunId ?: run {
-        val (runsCode, runsBody) = httpRequest(
-            urlString = "https://api.github.com/repos/$repoFullName/actions/runs?status=success&per_page=1",
-            headers = githubHeaders(pat)
-        )
-        if (runsCode !in 200..299) error("Failed fetching runs ($runsCode).")
-        val runs = JSONObject(runsBody).optJSONArray("workflow_runs") ?: JSONArray()
-        if (runs.length() == 0) error("No successful workflow runs found.")
-        runs.getJSONObject(0).getLong("id")
-    }
-
-    val (artCode, artBody) = httpRequest(
-        urlString = "https://api.github.com/repos/$repoFullName/actions/runs/$runId/artifacts",
-        headers = githubHeaders(pat)
-    )
-    if (artCode !in 200..299) error("Failed fetching artifacts ($artCode): $artBody")
-    val artifacts = JSONObject(artBody).optJSONArray("artifacts") ?: JSONArray()
-    if (artifacts.length() == 0) error("No artifacts found for run #$runId.")
-
-    var chosen = artifacts.getJSONObject(0)
-    for (i in 0 until artifacts.length()) {
-        val obj = artifacts.getJSONObject(i)
-        if (obj.optString("name", "").contains("apk", ignoreCase = true)) {
-            chosen = obj
-            break
-        }
-    }
-    val archiveUrl = chosen.getString("archive_download_url")
-    val artifactName = chosen.optString("name", "Minx-AI-Studio.apk")
-
-    val firstConn = (URL(archiveUrl).openConnection() as HttpURLConnection).apply {
-        requestMethod = "GET"
-        connectTimeout = 20000
-        readTimeout = 60000
-        instanceFollowRedirects = false
-        githubHeaders(pat).forEach { (k, v) -> setRequestProperty(k, v) }
-    }
-    val firstCode = firstConn.responseCode
-    val downloadConn = if (firstCode in 300..399) {
-        val redirectUrl = firstConn.getHeaderField("Location")
-        firstConn.disconnect()
-        if (redirectUrl.isNullOrBlank()) error("Missing redirect Location for artifact.")
-        (URL(redirectUrl).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 20000
-            readTimeout = 60000
-            instanceFollowRedirects = true
-        }
-    } else if (firstCode in 200..299) {
-        firstConn
-    } else {
-        firstConn.disconnect()
-        error("Artifact download failed with HTTP $firstCode")
-    }
-
-    var savedFileName = ""
-    downloadConn.inputStream.use { rawStream ->
-        ZipInputStream(rawStream).use { zip ->
-            var entry = zip.nextEntry
-            while (entry != null) {
-                if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
-                    val fileName = File(entry.name).name.ifBlank { "Minx-AI-Studio.apk" }
-                    savedFileName = saveBytesToDownloads(context, fileName, "application/vnd.android.package-archive", zip.readBytes())
-                    break
-                }
-                entry = zip.nextEntry
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = StudioColors.Surface),
+            border = BorderStroke(1.dp, StudioColors.Border)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Diagnostics",
+                    color = StudioColors.TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Version: $appVersion  •  Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+                    color = StudioColors.TextSecondary,
+                    fontSize = 12.sp
+                )
+                Text(
+                    text = "Saved projects: $projectCount  •  Storage warnings: $warningsCount",
+                    color = StudioColors.TextSecondary,
+                    fontSize = 12.sp
+                )
+                Text(
+                    text = "Engine: Google Gemini REST API only",
+                    color = StudioColors.Primary,
+                    fontSize = 12.sp
+                )
             }
         }
-    }
-    downloadConn.disconnect()
 
-    if (savedFileName.isBlank()) {
-        error("Downloaded '$artifactName' but no .apk entry was found inside.")
+        Spacer(modifier = Modifier.height(12.dp))
     }
-    "Saved APK to Downloads: $savedFileName"
 }
 
-private fun saveBytesToDownloads(
-    context: Context,
-    fileName: String,
-    mimeType: String,
-    bytes: ByteArray
-): String {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-            put(MediaStore.Downloads.MIME_TYPE, mimeType)
-            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+@Composable
+private fun SelectablePill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = if (selected) StudioColors.Primary.copy(alpha = 0.2f) else StudioColors.SurfaceElevated,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) StudioColors.Primary else StudioColors.Border
+        ),
+        modifier = Modifier.clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            color = if (selected) StudioColors.Primary else StudioColors.TextPrimary,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+        )
+    }
+}
+
+@Composable
+private fun ErrorFallbackComposable(
+    errorText: String,
+    onCopy: () -> Unit,
+    onDismiss: () -> Unit,
+    onOpenNativeFallback: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(StudioColors.Background)
+            .statusBarsPadding()
+            .padding(20.dp)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = "Minx AI Studio Error Screen",
+            color = StudioColors.Error,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
+            text = "The app caught this error safely instead of closing:",
+            color = StudioColors.TextSecondary,
+            fontSize = 13.sp
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(StudioColors.Surface)
+                .border(1.dp, StudioColors.Error.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                .padding(14.dp)
+        ) {
+            SelectionContainer {
+                Text(
+                    text = errorText,
+                    color = StudioColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
         }
-        val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            ?: error("Unable to create Downloads entry.")
-        context.contentResolver.openOutputStream(uri)?.use { out ->
-            out.write(bytes)
-        } ?: error("Unable to open output stream for $fileName.")
-        return fileName
-    } else {
-        val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
-        val outFile = File(dir, fileName)
-        FileOutputStream(outFile).use { it.write(bytes) }
-        return outFile.absolutePath
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = onDismiss,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = StudioColors.Primary,
+                    contentColor = StudioColors.OnPrimary
+                )
+            ) {
+                Text("Back to App")
+            }
+            OutlinedButton(onClick = onCopy) { Text("Copy Error") }
+            TextButton(onClick = onOpenNativeFallback) { Text("Safe View") }
+        }
     }
 }
