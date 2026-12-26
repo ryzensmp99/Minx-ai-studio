@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Left sharp pillar -->
+    <path android:pathData="M28,76L28,31L39,40L39,76Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="28"
+                android:startY="31"
+                android:endX="39"
+                android:endY="76">
+                <item android:offset="0" android:color="#FF00F0FF" />
+                <item android:offset="1" android:color="#FF0099CC" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Left diagonal cyber blade -->
+    <path android:pathData="M28,31L41,31L54,57L54,72L39,44Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="28"
+                android:startY="31"
+                android:endX="54"
+                android:endY="72">
+                <item android:offset="0" android:color="#FF00F0FF" />
+                <item android:offset="1" android:color="#FF9D4EDD" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Right diagonal cyber blade -->
+    <path android:pathData="M80,31L67,31L54,57L54,72L69,44Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="80"
+                android:startY="31"
+                android:endX="54"
+                android:endY="72">
+                <item android:offset="0" android:color="#FF9D4EDD" />
+                android:offset="1" android:color="#FF00F0FF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Right sharp pillar -->
+    <path android:pathData="M80,76L80,31L69,40L69,76Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="80"
+                android:startY="31"
+                android:endX="69"
+                android:endY="76">
+                <item android:offset="0" android:color="#FF9D4EDD" />
+                <item android:offset="1" android:color="#FF6A2BB8" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Center neon diamond spark -->
+    <path
+        android:pathData="M54,70L58.5,77L54,84L49.5,77Z"
+        android:fillColor="#FFFFFFFF" />
+</vector>
