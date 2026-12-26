@@ -40,6 +40,6 @@ actual class PlatformStorage(context: Context) {
         const val KEY_GITHUB_TOKEN = "github_token"
         const val KEY_GEMINI_API_KEY = "gemini_api_key"
         const val KEY_SELECTED_THEME = "selected_theme_id"
-        const val DEFAULT_THEME_ID = "obsidian_neon"
+        const val DEFAULT_THEME_ID = "neon_purple"
     }
 }
