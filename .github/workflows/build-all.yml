@@ -20,7 +20,7 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -41,8 +41,15 @@ jobs:
           echo "KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
           echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
 
+      - name: Ensure Gradle Wrapper Executable
+        run: |
+          if [ ! -f ./gradlew ]; then
+            gradle wrapper --gradle-version 8.9 --no-daemon
+          fi
+          chmod +x gradlew
+
       - name: Build Android APK
-        run: gradle :app:assembleRelease --no-daemon --stacktrace
+        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
 
       - name: Prepare Minx-AI-Studio.apk
         run: |
@@ -72,7 +79,7 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -84,10 +91,28 @@ jobs:
         run: |
           if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
             choco install wixtoolset -y --no-progress
+            $wixDirs = @(
+              "C:\Program Files (x86)\WiX Toolset v3.14\bin",
+              "C:\Program Files (x86)\WiX Toolset v3.11\bin",
+              "C:\Program Files\WiX Toolset v3.14\bin",
+              "C:\Program Files\WiX Toolset v3.11\bin"
+            )
+            foreach ($dir in $wixDirs) {
+              if (Test-Path (Join-Path $dir "candle.exe")) {
+                Add-Content -Path $env:GITHUB_PATH -Value $dir
+                break
+              }
+            }
           }
 
       - name: Build Windows EXE
-        run: gradle :desktopApp:packageExe --no-daemon --stacktrace
+        shell: pwsh
+        run: |
+          if (Test-Path .\gradlew.bat) {
+            .\gradlew.bat :desktopApp:packageExe --no-daemon --stacktrace
+          } else {
+            gradle :desktopApp:packageExe --no-daemon --stacktrace
+          }
 
       - name: Prepare Minx-AI-Studio-Windows.exe
         shell: pwsh
