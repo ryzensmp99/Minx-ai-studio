@@ -12,14 +12,10 @@ object GeminiModels {
         "gemini-4-hydrogen",
         "gemini-3.5-flash-lite",
         "gemini-4-neon",
-        "gemini-3.1-pro-preview",
-        "gemini-2.5-pro",
-        "gemini-2.5-flash",
-        "gemini-2.0-flash",
-        "gemini-1.5-pro"
+        "gemini-3.1-pro-preview"
     )
 
-    fun displayLabel(modelId: String): String = when (modelId) {
+    fun displayLabel(modelId: String): String = when (modelId.trim().removePrefix("models/")) {
         "gemini-4-helium" -> "#1 gemini-4-helium (Default)"
         "gemini-3.8-flash" -> "#2 gemini-3.8-flash"
         "gemini-4-hydrogen" -> "#3 gemini-4-hydrogen"
@@ -29,13 +25,23 @@ object GeminiModels {
         else -> modelId
     }
 
+    fun priorityIndex(modelId: String): Int {
+        val normalized = modelId.trim().removePrefix("models/")
+        val idx = PRIORITY_MODELS.indexOfFirst { it.equals(normalized, ignoreCase = true) }
+        return if (idx >= 0) idx else Int.MAX_VALUE
+    }
+
     fun buildOrderedList(extraModels: List<String> = emptyList()): List<String> {
         val merged = LinkedHashSet<String>()
         PRIORITY_MODELS.forEach { merged.add(it) }
         extraModels
             .map { it.trim().removePrefix("models/") }
             .filter { it.startsWith("gemini", ignoreCase = true) && it.isNotBlank() }
-            .forEach { merged.add(it) }
+            .forEach { candidate ->
+                if (merged.none { it.equals(candidate, ignoreCase = true) }) {
+                    merged.add(candidate)
+                }
+            }
         return merged.toList()
     }
 
@@ -44,11 +50,28 @@ object GeminiModels {
         smartFallbackEnabled: Boolean,
         extraModels: List<String> = emptyList()
     ): List<String> {
-        val cleanSelected = selectedModel.trim().ifBlank { DEFAULT_MODEL }
+        val cleanSelected = selectedModel.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
         if (!smartFallbackEnabled) return listOf(cleanSelected)
+
         val ordered = LinkedHashSet<String>()
-        ordered.add(cleanSelected)
-        buildOrderedList(extraModels).forEach { ordered.add(it) }
+        val normalizedExtras = extraModels
+            .map { it.trim().removePrefix("models/") }
+            .filter { it.startsWith("gemini", ignoreCase = true) && it.isNotBlank() }
+        val isKnownSelection = PRIORITY_MODELS.any { it.equals(cleanSelected, ignoreCase = true) } ||
+            normalizedExtras.any { it.equals(cleanSelected, ignoreCase = true) }
+
+        if (isKnownSelection) {
+            val canonical = PRIORITY_MODELS.firstOrNull { it.equals(cleanSelected, ignoreCase = true) }
+                ?: cleanSelected
+            ordered.add(canonical)
+        }
+
+        PRIORITY_MODELS.forEach { ordered.add(it) }
+        normalizedExtras.forEach { candidate ->
+            if (ordered.none { it.equals(candidate, ignoreCase = true) }) {
+                ordered.add(candidate)
+            }
+        }
         return ordered.toList()
     }
 }
@@ -140,53 +163,13 @@ data class BuildConfigState(
     val modLoader: String = "Fabric",
     val modVersion: String = "All Versions (1.21.1+)",
     val modJava: String = "Java 21",
+    val modLegacySupport: Boolean = true,
     val appTarget: String = "Android App",
     val appStack: String = "Kotlin + Compose",
     val scriptType: String = "Custom Panel / Dashboard",
     val scriptEnv: String = "Ubuntu / Debian",
     val launcherEdition: String = "Standalone Launcher",
-    val launcherPlatform: String = "Cross-Platform (Desktop)",
-    val launcherVersion: String = "All Versions (1.21.1+)",
-    val launcherCustomBranding: Boolean = true,
-    val launcherAutoUpdater: Boolean = true,
-    val launcherModManager: Boolean = true,
-    val launcherDualAuth: Boolean = true
-) {
-    fun summaryLine(): String = when (mode) {
-        BuildMode.PLUGIN -> {
-            val legacy = if (legacySupport) " | Legacy/ViaVersion" else ""
-            "$pluginPlatform | $pluginVersion | $pluginJava$legacy"
-        }
-        BuildMode.MOD -> "$modLoader | $modVersion | $modJava"
-        BuildMode.APP -> "$appTarget | $appStack"
-        BuildMode.SCRIPT -> "$scriptType | $scriptEnv"
-        BuildMode.LAUNCHER -> {
-            val flags = buildList {
-                if (launcherCustomBranding) add("Branding")
-                if (launcherAutoUpdater) add("Updater")
-                if (launcherModManager) add("Mods")
-                if (launcherDualAuth) add("Auth")
-            }.joinToString(", ")
-            "$launcherEdition | $launcherPlatform | $launcherVersion" + if (flags.isNotEmpty()) " | $flags" else ""
-        }
-    }
-}
-
-enum class LogLevel(val tag: String) {
-    INFO("INFO"),
-    MODEL("MODEL"),
-    FALLBACK("FALLBACK"),
-    SUCCESS("SUCCESS"),
-    WARN("WARN"),
-    ERROR("ERROR"),
-    GITHUB("GITHUB")
-}
-
-data class LogEntry(
-    val id: String = UUID.randomUUID().toString(),
-    val timestamp: String,
-    val level: LogLevel,
-    val message: String
+    val launcherPlatform: String = "Cross-Platform (Desktop)"
 )
 
 data class GeneratedFile(
@@ -200,115 +183,95 @@ data class SavedProject(
     val mode: BuildMode,
     val summary: String,
     val modelUsed: String,
-    val prompt: String,
-    val description: String,
     val createdAt: String,
-    val files: List<GeneratedFile>,
-    val githubUrl: String = ""
+    val prompt: String = "",
+    val files: List<GeneratedFile> = emptyList(),
+    val repoUrl: String = ""
 )
 
-data class StudioThemePreset(
+enum class LogLevel(val label: String) {
+    INFO("INFO"),
+    MODEL("MODEL"),
+    FALLBACK("FALLBACK"),
+    SUCCESS("SUCCESS"),
+    WARN("WARN"),
+    ERROR("ERROR")
+}
+
+data class LogEntry(
+    val id: String = UUID.randomUUID().toString(),
+    val timestamp: String,
+    val level: LogLevel,
+    val message: String
+)
+
+data class ThemePreset(
     val id: String,
-    val label: String,
+    val name: String,
     val accentHex: String,
     val liquidButtonHex: String,
     val secondaryHex: String,
     val bgTopHex: String,
-    val bgBottomHex: String,
-    val glowIntensity: Float
+    val bgBottomHex: String
 )
 
-object ThemeCatalog {
-    val PRESETS: List<StudioThemePreset> = listOf(
-        StudioThemePreset(
+object StudioThemePresets {
+    val PRESETS: List<ThemePreset> = listOf(
+        ThemePreset(
             id = "cyber_void",
-            label = "Cyber Void",
+            name = "Cyber Void",
             accentHex = "#00E5FF",
             liquidButtonHex = "#6366F1",
             secondaryHex = "#A855F7",
             bgTopHex = "#050918",
-            bgBottomHex = "#0D0720",
-            glowIntensity = 0.80f
+            bgBottomHex = "#0D0720"
         ),
-        StudioThemePreset(
-            id = "nebula_glass",
-            label = "Nebula Glass",
-            accentHex = "#A855F7",
-            liquidButtonHex = "#EC4899",
+        ThemePreset(
+            id = "nebula_violet",
+            name = "Nebula Violet",
+            accentHex = "#C084FC",
+            liquidButtonHex = "#7C3AED",
             secondaryHex = "#22D3EE",
-            bgTopHex = "#0B061B",
-            bgBottomHex = "#071426",
-            glowIntensity = 0.88f
+            bgTopHex = "#0A0618",
+            bgBottomHex = "#160B2B"
         ),
-        StudioThemePreset(
-            id = "matrix_pulse",
-            label = "Matrix Pulse",
+        ThemePreset(
+            id = "emerald_pulse",
+            name = "Emerald Pulse",
             accentHex = "#10B981",
-            liquidButtonHex = "#06B6D4",
-            secondaryHex = "#34D399",
-            bgTopHex = "#04110E",
-            bgBottomHex = "#061420",
-            glowIntensity = 0.78f
+            liquidButtonHex = "#059669",
+            secondaryHex = "#06B6D4",
+            bgTopHex = "#04120F",
+            bgBottomHex = "#071A1F"
         ),
-        StudioThemePreset(
-            id = "aurora_rose",
-            label = "Aurora Rose",
-            accentHex = "#F43F5E",
-            liquidButtonHex = "#A855F7",
-            secondaryHex = "#FB7185",
-            bgTopHex = "#160512",
-            bgBottomHex = "#0A0B20",
-            glowIntensity = 0.85f
-        ),
-        StudioThemePreset(
-            id = "solar_obsidian",
-            label = "Solar Neon",
+        ThemePreset(
+            id = "solar_amber",
+            name = "Solar Amber",
             accentHex = "#F59E0B",
-            liquidButtonHex = "#F43F5E",
-            secondaryHex = "#FBBF24",
-            bgTopHex = "#140B04",
-            bgBottomHex = "#120818",
-            glowIntensity = 0.82f
+            liquidButtonHex = "#EA580C",
+            secondaryHex = "#EC4899",
+            bgTopHex = "#140A05",
+            bgBottomHex = "#1E091A"
         ),
-        StudioThemePreset(
-            id = "arctic_neon",
-            label = "Arctic Neon",
+        ThemePreset(
+            id = "aurora_rose",
+            name = "Aurora Rose",
+            accentHex = "#F43F5E",
+            liquidButtonHex = "#E11D48",
+            secondaryHex = "#A855F7",
+            bgTopHex = "#15060C",
+            bgBottomHex = "#160824"
+        ),
+        ThemePreset(
+            id = "electric_cobalt",
+            name = "Electric Cobalt",
             accentHex = "#38BDF8",
             liquidButtonHex = "#2563EB",
-            secondaryHex = "#2DD4BF",
-            bgTopHex = "#040D1C",
-            bgBottomHex = "#071929",
-            glowIntensity = 0.75f
+            secondaryHex = "#818CF8",
+            bgTopHex = "#040A1A",
+            bgBottomHex = "#0C1230"
         )
     )
-
-    val ACCENT_SWATCHES: List<Pair<String, String>> = listOf(
-        "Cyan" to "#00E5FF",
-        "Violet" to "#A855F7",
-        "Emerald" to "#10B981",
-        "Rose" to "#F43F5E",
-        "Amber" to "#F59E0B",
-        "Sky" to "#38BDF8",
-        "Pink" to "#EC4899",
-        "Lime" to "#84CC16"
-    )
-
-    val BUTTON_SWATCHES: List<Pair<String, String>> = listOf(
-        "Indigo" to "#6366F1",
-        "Cyan" to "#06B6D4",
-        "Magenta" to "#D946EF",
-        "Rose" to "#F43F5E",
-        "Emerald" to "#059669",
-        "Royal" to "#2563EB",
-        "Orange" to "#EA580C",
-        "Violet" to "#7C3AED"
-    )
-
-    fun parseColorSafe(hex: String, fallback: Color = Color(0xFF00E5FF)): Color = try {
-        Color(android.graphics.Color.parseColor(hex))
-    } catch (_: Throwable) {
-        fallback
-    }
 }
 
 data class StudioSettingsState(
@@ -326,9 +289,23 @@ data class StudioSettingsState(
     val bgBottomHex: String = "#0D0720",
     val glowIntensity: Float = 0.80f
 ) {
-    val accentColor: Color get() = ThemeCatalog.parseColorSafe(accentHex, Color(0xFF00E5FF))
-    val liquidButtonColor: Color get() = ThemeCatalog.parseColorSafe(liquidButtonHex, Color(0xFF6366F1))
-    val secondaryColor: Color get() = ThemeCatalog.parseColorSafe(secondaryHex, Color(0xFFA855F7))
-    val bgTopColor: Color get() = ThemeCatalog.parseColorSafe(bgTopHex, Color(0xFF050918))
-    val bgBottomColor: Color get() = ThemeCatalog.parseColorSafe(bgBottomHex, Color(0xFF0D0720))
+    val accentColor: Color get() = parseHexColor(accentHex, Color(0xFF00E5FF))
+    val liquidButtonColor: Color get() = parseHexColor(liquidButtonHex, Color(0xFF6366F1))
+    val secondaryColor: Color get() = parseHexColor(secondaryHex, Color(0xFFA855F7))
+    val bgTopColor: Color get() = parseHexColor(bgTopHex, Color(0xFF050918))
+    val bgBottomColor: Color get() = parseHexColor(bgBottomHex, Color(0xFF0D0720))
+}
+
+fun parseHexColor(hex: String, fallback: Color): Color {
+    return try {
+        val cleaned = hex.trim().removePrefix("#")
+        val parsed = when (cleaned.length) {
+            6 -> ("FF$cleaned").toLong(16)
+            8 -> cleaned.toLong(16)
+            else -> return fallback
+        }
+        Color(parsed)
+    } catch (_: Throwable) {
+        fallback
+    }
 }
