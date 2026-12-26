@@ -32,7 +32,7 @@ sealed class GeminiResult {
 }
 
 object GeminiEngine {
-    private const val REQUEST_TIMEOUT_MS = 140_000 // 140s within 120s-180s range
+    private const val REQUEST_TIMEOUT_MS = 140_000
 
     suspend fun executeAutonomousGeneration(
         apiKey: String,
@@ -94,7 +94,12 @@ object GeminiEngine {
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             connection.doOutput = true
 
-            val sanitizedPrompt = prompt.replace("\"", "\\"").replace("\n", "\\n")
+            val sanitizedPrompt = prompt
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\r", "\\r")
+                .replace("\n", "\\n")
+                .replace("\t", "\\t")
             val requestBody = """{"contents":[{"parts":[{"text":"$sanitizedPrompt"}]}]}"""
 
             OutputStreamWriter(connection.outputStream, "UTF-8").use { writer ->
@@ -107,14 +112,14 @@ object GeminiEngine {
                 val resp = BufferedReader(InputStreamReader(connection.inputStream, "UTF-8")).use { it.readText() }
                 GeminiResult.Success(model, resp)
             } else {
-                val errorBody = try {
-                    BufferedReader(InputStreamReader(connection.errorStream ?: connection.inputStream, "UTF-8")).use { it.readText() }
-                } catch (_: Exception) { "HTTP $responseCode" }
-                onLog("[GEMINI HTTP $responseCode] $errorBody")
-                GeminiResult.Error("HTTP $responseCode from $model")
+                val errorText = connection.errorStream?.let { stream ->
+                    BufferedReader(InputStreamReader(stream, "UTF-8")).use { it.readText() }
+                } ?: "HTTP $responseCode"
+                onLog("[GEMINI] HTTP $responseCode from $model")
+                GeminiResult.Error("HTTP $responseCode: ${errorText.take(240)}")
             }
         } catch (e: Exception) {
-            GeminiResult.Error("${e.message}")
+            GeminiResult.Error(e.message ?: e::class.simpleName ?: "Unknown network error")
         } finally {
             connection?.disconnect()
         }
