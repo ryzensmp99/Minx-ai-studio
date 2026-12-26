@@ -9,14 +9,14 @@ android {
     namespace = "com.minxaistudio.app"
     compileSdk = 35
 
-    val ciVersionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1) + 1
+    val ciVersionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1) + 100
 
     defaultConfig {
         applicationId = "com.minxaistudio.app"
         minSdk = 26
         targetSdk = 35
         versionCode = ciVersionCode
-        versionName = "1.0.$versionCode"
+        versionName = "2.0.$versionCode"
     }
 
     val keystorePath = System.getenv("KEYSTORE_FILE")
