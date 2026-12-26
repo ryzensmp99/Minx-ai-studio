@@ -12,12 +12,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import com.minxaistudio.app.glass.StudioGlassOverlay
 import com.minxaistudio.app.storage.PlatformStorage
 
 class MainActivity : ComponentActivity() {
 
-    private var studioGlassOverlay: StudioGlassOverlay? = null
     private var composeContentView: View? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -34,7 +32,6 @@ class MainActivity : ComponentActivity() {
             MinxStudioApp(storage = storage)
         }
         applyNavigationBarPadding()
-        studioGlassOverlay = StudioGlassOverlay(this).also { it.attach() }
     }
 
     private fun applyNavigationBarPadding() {
@@ -89,12 +86,9 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         composeContentView?.let { ViewCompat.requestApplyInsets(it) }
-        studioGlassOverlay?.refresh()
     }
 
     override fun onDestroy() {
-        studioGlassOverlay?.detach()
-        studioGlassOverlay = null
         composeContentView = null
         super.onDestroy()
     }
