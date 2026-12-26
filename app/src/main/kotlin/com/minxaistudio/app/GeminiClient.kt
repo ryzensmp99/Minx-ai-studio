@@ -48,6 +48,13 @@ object GeminiClient {
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 50_000
 
+    private data class AttemptResult(
+        val ok: Boolean,
+        val text: String? = null,
+        val errorMessage: String = "",
+        val retryable: Boolean = true
+    )
+
     suspend fun generateProject(
         config: BuildConfigState,
         settings: StudioSettingsState,
@@ -126,378 +133,236 @@ object GeminiClient {
         )
     }
 
-    suspend fun testGeminiKey(
-        settings: StudioSettingsState,
-        onLog: (LogLevel, String) -> Unit
-    ): ApiCheckResult = withContext(Dispatchers.IO) {
-        val apiKey = settings.geminiApiKey.trim()
-        if (apiKey.isEmpty()) {
-            return@withContext ApiCheckResult(false, "Please enter a Gemini API key first.")
-        }
-        val chain = GeminiModels.buildFallbackChain(
-            selectedModel = settings.defaultModel,
-            smartFallbackEnabled = settings.smartFallbackEnabled,
-            extraModels = settings.extraModels
-        )
-        for ((idx, model) in chain.withIndex()) {
-            onLog(LogLevel.MODEL, "Testing Gemini key with $model...")
-            val res = callGenerateContent(
-                apiKey = apiKey,
-                model = model,
-                prompt = "Reply with exactly: OK"
-            )
-            if (res.ok) {
-                onLog(LogLevel.SUCCESS, "API key verified on $model")
-                return@withContext ApiCheckResult(
-                    success = true,
-                    message = "Connected via $model",
-                    detail = res.text.orEmpty().trim().take(80)
-                )
-            }
-            if (!res.retryable) {
-                onLog(LogLevel.ERROR, "Key test rejected on $model: ${res.errorMessage}")
-                return@withContext ApiCheckResult(false, res.errorMessage)
-            }
-            if (idx < chain.lastIndex && settings.smartFallbackEnabled) {
-                onLog(LogLevel.FALLBACK, "Test fallback: $model -> ${chain[idx + 1]} (${res.errorMessage})")
-            }
-        }
-        ApiCheckResult(false, "Key could not reach any configured Gemini model.")
-    }
-
-    suspend fun fetchAvailableModels(
-        apiKey: String,
-        onLog: (LogLevel, String) -> Unit
-    ): ModelDiscoveryResult = withContext(Dispatchers.IO) {
+    suspend fun checkApiKey(apiKey: String): ApiCheckResult = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
-            return@withContext ModelDiscoveryResult(false, message = "Enter a Gemini API key first.")
+            return@withContext ApiCheckResult(
+                success = false,
+                message = "API key is empty"
+            )
         }
-        var conn: HttpURLConnection? = null
         try {
             val encodedKey = URLEncoder.encode(cleanKey, "UTF-8")
-            val url = URL("$BASE_URL/models?key=$encodedKey")
-            conn = (url.openConnection() as HttpURLConnection).apply {
+            val conn = (URL("$BASE_URL/models?key=$encodedKey").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = 20_000
-                setRequestProperty("Accept", "application/json")
             }
             val code = conn.responseCode
-            val body = readStreamSafe(if (code in 200..299) conn.inputStream else conn.errorStream)
-            if (code !in 200..299) {
-                val err = extractGeminiError(body, code)
-                onLog(LogLevel.ERROR, "Model discovery failed: $err")
-                return@withContext ModelDiscoveryResult(false, message = err)
+            val body = readStream(if (code in 200..299) conn.inputStream else conn.errorStream)
+            conn.disconnect()
+            if (code in 200..299) {
+                val modelsArr = JSONObject(body).optJSONArray("models") ?: JSONArray()
+                ApiCheckResult(
+                    success = true,
+                    message = "Gemini API key is valid",
+                    detail = "${modelsArr.length()} model(s) visible | Default: ${GeminiModels.DEFAULT_MODEL}"
+                )
+            } else {
+                ApiCheckResult(
+                    success = false,
+                    message = "HTTP $code: ${extractApiError(body)}"
+                )
             }
-            val root = JSONObject(body)
-            val arr = root.optJSONArray("models") ?: JSONArray()
-            val found = mutableListOf<String>()
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val name = obj.optString("name", "").removePrefix("models/").trim()
+        } catch (t: Throwable) {
+            ApiCheckResult(
+                success = false,
+                message = t.message ?: "Network error"
+            )
+        }
+    }
+
+    suspend fun discoverModels(apiKey: String): ModelDiscoveryResult = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            return@withContext ModelDiscoveryResult(
+                success = false,
+                message = "Add a Gemini API key first."
+            )
+        }
+        try {
+            val encodedKey = URLEncoder.encode(cleanKey, "UTF-8")
+            val conn = (URL("$BASE_URL/models?key=$encodedKey").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 25_000
+            }
+            val code = conn.responseCode
+            val body = readStream(if (code in 200..299) conn.inputStream else conn.errorStream)
+            conn.disconnect()
+
+            if (code !in 200..299) {
+                return@withContext ModelDiscoveryResult(
+                    success = false,
+                    message = "HTTP $code: ${extractApiError(body)}"
+                )
+            }
+
+            val discovered = mutableListOf<String>()
+            val modelsArr = JSONObject(body).optJSONArray("models") ?: JSONArray()
+            for (i in 0 until modelsArr.length()) {
+                val obj = modelsArr.optJSONObject(i) ?: continue
+                val rawName = obj.optString("name", "").removePrefix("models/").trim()
+                if (!rawName.startsWith("gemini", ignoreCase = true)) continue
                 val methods = obj.optJSONArray("supportedGenerationMethods")
-                var supportsGen = methods == null
+                var supportsGenerate = methods == null
                 if (methods != null) {
                     for (m in 0 until methods.length()) {
                         if (methods.optString(m) == "generateContent") {
-                            supportsGen = true
+                            supportsGenerate = true
                             break
                         }
                     }
                 }
-                if (supportsGen && name.startsWith("gemini", ignoreCase = true)) {
-                    found.add(name)
-                }
+                if (supportsGenerate) discovered.add(rawName)
             }
-            onLog(LogLevel.SUCCESS, "Discovered ${found.size} Gemini models from API")
+
+            val ordered = GeminiModels.buildOrderedList(discovered)
             ModelDiscoveryResult(
                 success = true,
-                models = found,
-                message = "Synced ${found.size} available models (priority order #1-#6 locked)."
+                models = ordered,
+                message = "Discovered ${discovered.size} Gemini model(s). Priority chain locked to ${GeminiModels.PRIORITY_MODELS.size} default model(s)."
             )
         } catch (t: Throwable) {
-            val msg = t.message ?: t.javaClass.simpleName
-            onLog(LogLevel.ERROR, "Model discovery error: $msg")
-            ModelDiscoveryResult(false, message = msg)
-        } finally {
-            try { conn?.disconnect() } catch (_: Throwable) {}
-        }
-    }
-
-    suspend fun verifyGitHubToken(
-        pat: String,
-        onLog: (LogLevel, String) -> Unit
-    ): ApiCheckResult = withContext(Dispatchers.IO) {
-        val token = pat.trim()
-        if (token.isEmpty()) {
-            return@withContext ApiCheckResult(false, "Please enter a GitHub PAT first.")
-        }
-        var conn: HttpURLConnection? = null
-        try {
-            val url = URL("https://api.github.com/user")
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = 20_000
-                setRequestProperty("Authorization", "Bearer $token")
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "Minx-AI-Studio")
-            }
-            val code = conn.responseCode
-            val body = readStreamSafe(if (code in 200..299) conn.inputStream else conn.errorStream)
-            if (code in 200..299) {
-                val login = JSONObject(body).optString("login", "GitHub User")
-                onLog(LogLevel.GITHUB, "Verified GitHub PAT for @$login")
-                ApiCheckResult(true, "Connected as @$login", login)
-            } else {
-                val msg = "HTTP $code: GitHub rejected token"
-                onLog(LogLevel.ERROR, msg)
-                ApiCheckResult(false, msg)
-            }
-        } catch (t: Throwable) {
-            val msg = t.message ?: t.javaClass.simpleName
-            onLog(LogLevel.ERROR, "GitHub check failed: $msg")
-            ApiCheckResult(false, msg)
-        } finally {
-            try { conn?.disconnect() } catch (_: Throwable) {}
+            ModelDiscoveryResult(
+                success = false,
+                message = t.message ?: "Model discovery failed"
+            )
         }
     }
 
     suspend fun pushProjectToGitHub(
-        pat: String,
         project: SavedProject,
+        token: String,
+        ownerHint: String,
         onLog: (LogLevel, String) -> Unit
     ): GitHubPushResult = withContext(Dispatchers.IO) {
-        val token = pat.trim()
-        if (token.isEmpty()) {
-            return@withContext GitHubPushResult(false, message = "Add a GitHub PAT in Settings first.")
+        val cleanToken = token.trim()
+        if (cleanToken.isEmpty()) {
+            return@withContext GitHubPushResult(
+                success = false,
+                message = "GitHub Personal Access Token is empty."
+            )
         }
         try {
-            val userRes = githubRequest("GET", "https://api.github.com/user", token, null)
-            if (userRes.first !in 200..299) {
-                return@withContext GitHubPushResult(false, message = "GitHub auth failed (HTTP ${userRes.first}).")
+            onLog(LogLevel.INFO, "Verifying GitHub token...")
+            val userConn = (URL("https://api.github.com/user").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Authorization", "Bearer $cleanToken")
+                setRequestProperty("Accept", "application/vnd.github+json")
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 20_000
             }
-            val owner = JSONObject(userRes.second).optString("login", "")
-            if (owner.isBlank()) {
-                return@withContext GitHubPushResult(false, message = "Could not read GitHub username.")
-            }
-
-            val repoName = project.name
-                .lowercase(Locale.ROOT)
-                .replace(Regex("[^a-z0-9._-]+"), "-")
-                .trim('-')
-                .ifBlank { "minx-project" }
-
-            onLog(LogLevel.GITHUB, "Checking repo $owner/$repoName...")
-            val checkRepo = githubRequest("GET", "https://api.github.com/repos/$owner/$repoName", token, null)
-            if (checkRepo.first == 404) {
-                val createBody = JSONObject().apply {
-                    put("name", repoName)
-                    put("description", project.description.ifBlank { "Generated by Minx AI Studio" }.take(200))
-                    put("private", false)
-                    put("auto_init", true)
-                }.toString()
-                val created = githubRequest("POST", "https://api.github.com/user/repos", token, createBody)
-                if (created.first !in 200..299) {
-                    return@withContext GitHubPushResult(
-                        false,
-                        message = "Failed to create repo (HTTP ${created.first})."
-                    )
-                }
-                onLog(LogLevel.GITHUB, "Created repository $owner/$repoName")
+            val userCode = userConn.responseCode
+            val userBody = readStream(if (userCode in 200..299) userConn.inputStream else userConn.errorStream)
+            userConn.disconnect()
+            if (userCode !in 200..299) {
+                return@withContext GitHubPushResult(
+                    success = false,
+                    message = "GitHub auth failed (HTTP $userCode): ${extractApiError(userBody)}"
+                )
             }
 
-            var uploaded = 0
+            val login = JSONObject(userBody).optString("login", "").ifBlank { ownerHint.trim() }
+            val repoName = sanitizeRepoName(project.name)
+            onLog(LogLevel.INFO, "Preparing repository $login/$repoName...")
+
+            val createPayload = JSONObject().apply {
+                put("name", repoName)
+                put("description", project.summary.ifBlank { "Generated by Minx AI Studio" })
+                put("private", false)
+                put("auto_init", true)
+            }
+            val createConn = (URL("https://api.github.com/user/repos").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Authorization", "Bearer $cleanToken")
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("Content-Type", "application/json")
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 25_000
+                outputStream.use { it.write(createPayload.toString().toByteArray(Charsets.UTF_8)) }
+            }
+            val createCode = createConn.responseCode
+            val createBody = readStream(if (createCode in 200..299) createConn.inputStream else createConn.errorStream)
+            createConn.disconnect()
+            if (createCode !in 200..299 && createCode != 422) {
+                return@withContext GitHubPushResult(
+                    success = false,
+                    message = "Repo create failed (HTTP $createCode): ${extractApiError(createBody)}"
+                )
+            }
+
+            val encodedOwner = URLEncoder.encode(login, "UTF-8")
+            val encodedRepo = URLEncoder.encode(repoName, "UTF-8")
             for (file in project.files) {
                 val cleanPath = file.path.trim().trimStart('/')
-                if (cleanPath.isBlank()) continue
-                val encodedPath = cleanPath.split("/").joinToString("/") {
-                    URLEncoder.encode(it, "UTF-8").replace("+", "%20")
+                if (cleanPath.isEmpty()) continue
+                val encodedContent = Base64.encodeToString(file.content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                val filePayload = JSONObject().apply {
+                    put("message", "Add $cleanPath via Minx AI Studio")
+                    put("content", encodedContent)
                 }
-                val contentUrl = "https://api.github.com/repos/$owner/$repoName/contents/$encodedPath"
-                val existing = githubRequest("GET", contentUrl, token, null)
-                val sha = if (existing.first in 200..299) {
-                    try { JSONObject(existing.second).optString("sha", "") } catch (_: Throwable) { "" }
-                } else {
-                    ""
+                val putUrl = "https://api.github.com/repos/$encodedOwner/$encodedRepo/contents/$cleanPath"
+                val putConn = (URL(putUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "PUT"
+                    doOutput = true
+                    setRequestProperty("Authorization", "Bearer $cleanToken")
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("Content-Type", "application/json")
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = 25_000
+                    outputStream.use { it.write(filePayload.toString().toByteArray(Charsets.UTF_8)) }
                 }
-                val payload = JSONObject().apply {
-                    put("message", "Minx AI Studio: update $cleanPath")
-                    put(
-                        "content",
-                        Base64.encodeToString(file.content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-                    )
-                    if (sha.isNotBlank()) put("sha", sha)
-                }.toString()
-                val putRes = githubRequest("PUT", contentUrl, token, payload)
-                if (putRes.first in 200..299) {
-                    uploaded++
-                    onLog(LogLevel.GITHUB, "Uploaded $cleanPath")
-                } else {
-                    onLog(LogLevel.WARN, "Skipped $cleanPath (HTTP ${putRes.first})")
+                val putCode = putConn.responseCode
+                if (putCode !in 200..299) {
+                    val err = readStream(putConn.errorStream)
+                    onLog(LogLevel.WARN, "Skipped $cleanPath (HTTP $putCode): ${extractApiError(err)}")
                 }
+                putConn.disconnect()
             }
 
-            val repoUrl = "https://github.com/$owner/$repoName"
-            if (uploaded > 0) {
-                onLog(LogLevel.SUCCESS, "Pushed $uploaded/${project.files.size} file(s) to $repoUrl")
-                GitHubPushResult(true, repoUrl, "Pushed $uploaded file(s) to GitHub.")
-            } else {
-                GitHubPushResult(false, repoUrl, "No files could be uploaded.")
-            }
+            val repoUrl = "https://github.com/$login/$repoName"
+            onLog(LogLevel.SUCCESS, "Pushed project to $repoUrl")
+            GitHubPushResult(
+                success = true,
+                repoUrl = repoUrl,
+                message = "Pushed ${project.files.size} file(s) to $login/$repoName"
+            )
         } catch (t: Throwable) {
-            val msg = t.message ?: t.javaClass.simpleName
-            onLog(LogLevel.ERROR, "GitHub push error: $msg")
-            GitHubPushResult(false, message = msg)
-        }
-    }
-
-    fun createDemoProject(config: BuildConfigState): SavedProject {
-        val name = config.projectName.trim().ifBlank {
-            when (config.mode) {
-                BuildMode.PLUGIN -> "MinxCorePlugin"
-                BuildMode.MOD -> "MinxCraftMod"
-                BuildMode.APP -> if (config.appTarget == "Mobile Game") "NeonRunnerGame" else "MinxPocketApp"
-                BuildMode.SCRIPT -> "MinxInstaller"
-                BuildMode.LAUNCHER -> "MinxEditionLauncher"
-            }
-        }
-        val files = when (config.mode) {
-            BuildMode.PLUGIN -> listOf(
-                GeneratedFile(
-                    "pom.xml",
-                    """<project>
-  <modelVersion>4.0.0</modelVersion>
-  <groupId>com.minx.plugin</groupId>
-  <artifactId>${name.lowercase(Locale.ROOT)}</artifactId>
-  <version>1.0.0</version>
-  <properties>
-    <java.version>${config.pluginJava.substringAfter("Java ")}</java.version>
-  </properties>
-</project>"""
-                ),
-                GeneratedFile(
-                    "src/main/resources/plugin.yml",
-                    """name: $name
-version: 1.0.0
-main: com.minx.plugin.Main
-api-version: '1.21'
-# Target: ${config.pluginPlatform} | ${config.pluginVersion} | Legacy: ${config.legacySupport}"""
-                ),
-                GeneratedFile(
-                    "src/main/java/com/minx/plugin/Main.java",
-                    """package com.minx.plugin;
-
-import org.bukkit.plugin.java.JavaPlugin;
-
-public final class Main extends JavaPlugin {
-    @Override
-    public void onEnable() {
-        getLogger().info("$name enabled for ${config.pluginPlatform} (${config.pluginVersion})");
-    }
-}"""
-                )
-            )
-            BuildMode.MOD -> listOf(
-                GeneratedFile(
-                    "gradle.properties",
-                    """mod_id=${name.lowercase(Locale.ROOT)}
-mod_loader=${config.modLoader}
-minecraft_version=${config.modVersion}
-java_version=${config.modJava}"""
-                ),
-                GeneratedFile(
-                    "README.md",
-                    "# $name\n\nLoader: ${config.modLoader}\nVersion: ${config.modVersion}\nJava: ${config.modJava}\n"
-                )
-            )
-            BuildMode.APP -> listOf(
-                GeneratedFile(
-                    "README.md",
-                    "# $name\n\nTarget: ${config.appTarget}\nStack: ${config.appStack}\nPrompt: ${config.prompt.ifBlank { "Starter preview" }}\n"
-                ),
-                GeneratedFile(
-                    "MainScreen.kt",
-                    """// Starter template for $name (${config.appTarget})
-// Stack: ${config.appStack}
-fun launchApp() {
-    println("Minx AI Studio preview ready!")
-}"""
-                )
-            )
-            BuildMode.SCRIPT -> listOf(
-                GeneratedFile(
-                    "install.sh",
-                    """#!/usr/bin/env bash
-set -euo pipefail
-# $name - ${config.scriptType} (${config.scriptEnv})
-echo "[Minx AI Studio] Starting ${config.scriptType}..."
-echo "[OK] Environment ${config.scriptEnv} verified."
-"""
-                )
-            )
-            BuildMode.LAUNCHER -> listOf(
-                GeneratedFile(
-                    "launcher-config.json",
-                    """{
-  "edition": "$name",
-  "type": "${config.launcherEdition}",
-  "platform": "${config.launcherPlatform}",
-  "mcVersion": "${config.launcherVersion}",
-  "customBranding": ${config.launcherCustomBranding},
-  "autoUpdater": ${config.launcherAutoUpdater},
-  "modManager": ${config.launcherModManager},
-  "dualAuth": ${config.launcherDualAuth}
-}"""
-                ),
-                GeneratedFile(
-                    "README.md",
-                    "# $name (My Edition)\n\nStandalone launcher blueprint created with Minx AI Studio."
-                )
+            GitHubPushResult(
+                success = false,
+                message = t.message ?: "GitHub push failed"
             )
         }
-        return SavedProject(
-            name = name,
-            mode = config.mode,
-            summary = config.summaryLine(),
-            modelUsed = "demo-template",
-            prompt = config.prompt.ifBlank { "Sample preview generated locally" },
-            description = "Local demo blueprint (${config.mode.title})",
-            createdAt = nowTimestamp(),
-            files = files
-        )
     }
-
-    private data class HttpAttempt(
-        val ok: Boolean,
-        val text: String? = null,
-        val retryable: Boolean = true,
-        val errorMessage: String = ""
-    )
 
     private fun callGenerateContent(
         apiKey: String,
         model: String,
         prompt: String
-    ): HttpAttempt {
+    ): AttemptResult {
         var conn: HttpURLConnection? = null
         return try {
-            val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
-            val endpoint = "$BASE_URL/models/$model:generateContent?key=$encodedKey"
+            val encodedModel = URLEncoder.encode(model.trim().removePrefix("models/"), "UTF-8")
+            val encodedKey = URLEncoder.encode(apiKey.trim(), "UTF-8")
+            val endpoint = "$BASE_URL/models/$encodedModel:generateContent?key=$encodedKey"
+
+            val partObj = JSONObject().put("text", prompt)
+            val contentObj = JSONObject().apply {
+                put("role", "user")
+                put("parts", JSONArray().put(partObj))
+            }
             val payload = JSONObject().apply {
-                val contents = JSONArray().put(
+                put("contents", JSONArray().put(contentObj))
+                put(
+                    "generationConfig",
                     JSONObject().apply {
-                        put("role", "user")
-                        put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                        put("temperature", 0.7)
+                        put("maxOutputTokens", 8192)
                     }
                 )
-                put("contents", contents)
-                put("generationConfig", JSONObject().apply {
-                    put("temperature", 0.35)
-                    put("maxOutputTokens", 8192)
-                })
-            }.toString()
+            }
 
             conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -505,133 +370,93 @@ echo "[OK] Environment ${config.scriptEnv} verified."
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("Accept", "application/json")
-            }
-
-            conn.outputStream.use { os ->
-                os.write(payload.toByteArray(Charsets.UTF_8))
-                os.flush()
+                outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
             }
 
             val code = conn.responseCode
-            val body = readStreamSafe(if (code in 200..299) conn.inputStream else conn.errorStream)
+            val body = readStream(if (code in 200..299) conn.inputStream else conn.errorStream)
 
             if (code in 200..299) {
-                val root = JSONObject(body)
-                val candidates = root.optJSONArray("candidates")
-                if (candidates == null || candidates.length() == 0) {
-                    return HttpAttempt(false, retryable = true, errorMessage = "No candidates returned")
-                }
-                val parts = candidates.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")
-                val textBuilder = StringBuilder()
-                if (parts != null) {
-                    for (i in 0 until parts.length()) {
-                        textBuilder.append(parts.optJSONObject(i)?.optString("text", "").orEmpty())
-                    }
-                }
-                val finalText = textBuilder.toString()
-                if (finalText.isBlank()) {
-                    HttpAttempt(false, retryable = true, errorMessage = "Blank response text")
+                val text = extractGeneratedText(body)
+                if (text.isBlank()) {
+                    AttemptResult(
+                        ok = false,
+                        errorMessage = "Empty candidate text returned",
+                        retryable = true
+                    )
                 } else {
-                    HttpAttempt(true, text = finalText)
+                    AttemptResult(ok = true, text = text, retryable = false)
                 }
             } else {
-                val errMsg = extractGeminiError(body, code)
-                val retryable = code in setOf(404, 408, 429, 500, 502, 503, 504)
-                HttpAttempt(false, retryable = retryable, errorMessage = errMsg)
+                val errMsg = extractApiError(body)
+                val retryable = isRetryableError(code, errMsg)
+                AttemptResult(
+                    ok = false,
+                    errorMessage = "HTTP $code: $errMsg",
+                    retryable = retryable
+                )
             }
-        } catch (e: SocketTimeoutException) {
-            HttpAttempt(false, retryable = true, errorMessage = "Timeout (${READ_TIMEOUT_MS / 1000}s)")
+        } catch (_: SocketTimeoutException) {
+            AttemptResult(
+                ok = false,
+                errorMessage = "Request timed out after ${READ_TIMEOUT_MS / 1000}s",
+                retryable = true
+            )
         } catch (t: Throwable) {
-            val msg = t.message?.take(140) ?: t.javaClass.simpleName
-            HttpAttempt(false, retryable = true, errorMessage = "Network error: $msg")
+            AttemptResult(
+                ok = false,
+                errorMessage = t.message ?: t.javaClass.simpleName,
+                retryable = true
+            )
         } finally {
-            try { conn?.disconnect() } catch (_: Throwable) {}
+            conn?.disconnect()
         }
     }
 
-    private fun githubRequest(
-        method: String,
-        urlStr: String,
-        token: String,
-        body: String?
-    ): Pair<Int, String> {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = method
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = 25_000
-                setRequestProperty("Authorization", "Bearer $token")
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "Minx-AI-Studio")
-                if (body != null) {
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                }
-            }
-            if (body != null) {
-                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            }
-            val code = conn.responseCode
-            val resp = readStreamSafe(if (code in 200..299) conn.inputStream else conn.errorStream)
-            code to resp
-        } finally {
-            try { conn?.disconnect() } catch (_: Throwable) {}
+    private fun isRetryableError(httpCode: Int, message: String): Boolean {
+        val lower = message.lowercase(Locale.US)
+        if (lower.contains("api_key_invalid") || lower.contains("api key not valid") || lower.contains("invalid api key")) {
+            return false
+        }
+        return when (httpCode) {
+            401 -> false
+            403 -> lower.contains("model") || lower.contains("quota") || lower.contains("rate")
+            404, 408, 429, 500, 502, 503, 504 -> true
+            400 -> lower.contains("model") || lower.contains("not supported") || lower.contains("deprecated") || lower.contains("unavailable")
+            else -> httpCode >= 500
         }
     }
 
     private fun buildGenerationPrompt(config: BuildConfigState): String {
-        val name = config.projectName.trim().ifBlank { "Minx${config.mode.shortLabel}Project" }
-        val userIdea = config.prompt.trim().ifBlank { "Create a clean, production-ready starter project." }
+        val titleHint = config.projectName.trim().ifBlank { "MinxProject" }
         val specs = when (config.mode) {
-            BuildMode.PLUGIN -> """Mode: Minecraft Plugin
-- Platform: ${config.pluginPlatform} (if All-in-One, support Paper, Spigot, Purpur, Bukkit, and Velocity cleanly)
-- Version target: ${config.pluginVersion}
-- Java version: ${config.pluginJava}
-- Old version / Legacy / ViaVersion-friendly support: ${if (config.legacySupport) "ENABLED" else "DISABLED"}"""
-            BuildMode.MOD -> """Mode: Minecraft Mod
-- Mod Loader: ${config.modLoader}
-- Version target: ${config.modVersion}
-- Java version: ${config.modJava}"""
-            BuildMode.APP -> """Mode: Mobile Application
-- App Type: ${config.appTarget}
-- Tech Stack: ${config.appStack}"""
-            BuildMode.SCRIPT -> """Mode: Shell Automation Script (install.sh)
-- Script Type: ${config.scriptType}
-- Target Environment: ${config.scriptEnv}"""
-            BuildMode.LAUNCHER -> """Mode: Custom Standalone Minecraft Launcher (My Edition)
-- Edition Type: ${config.launcherEdition}
-- Target Platform: ${config.launcherPlatform}
-- Minecraft Version: ${config.launcherVersion}
-- Custom Branding & Splash: ${config.launcherCustomBranding}
-- Auto-Updater: ${config.launcherAutoUpdater}
-- Built-in Mod/Resource Manager: ${config.launcherModManager}
-- Microsoft + Offline Auth Support: ${config.launcherDualAuth}"""
+            BuildMode.PLUGIN -> "Platform: ${config.pluginPlatform} | MC Version: ${config.pluginVersion} | Java: ${config.pluginJava} | Legacy Support: ${config.legacySupport}"
+            BuildMode.MOD -> "Loader: ${config.modLoader} | MC Version: ${config.modVersion} | Java: ${config.modJava} | Legacy Support: ${config.modLegacySupport}"
+            BuildMode.APP -> "Target: ${config.appTarget} | Stack: ${config.appStack}"
+            BuildMode.SCRIPT -> "Type: ${config.scriptType} | Env: ${config.scriptEnv}"
+            BuildMode.LAUNCHER -> "Edition: ${config.launcherEdition} | Platform: ${config.launcherPlatform}"
         }
+        return """
+            You are Minx AI Studio code generator.
+            Build Mode: ${config.mode.title}
+            Project Name: $titleHint
+            Specs: $specs
 
-        return """You are Minx AI Studio, a senior software engineer.
-Generate a complete, clean, well-structured project matching the exact specifications below.
+            User Request:
+            ${config.prompt.trim()}
 
-Project Name: $name
-$specs
-
-User Request:
-$userIdea
-
-STRICT OUTPUT FORMAT:
-Respond with ONLY valid JSON (no markdown commentary outside JSON) in this exact format:
-{
-  "name": "$name",
-  "description": "Short 1-line summary",
-  "files": [
-    {
-      "path": "relative/path/to/file",
-      "content": "complete file content"
-    }
-  ]
-}
-Include all core source, build/config files, and a concise README.md."""
+            Return ONLY a valid JSON object matching this exact schema (no markdown fences):
+            {
+              "name": "$titleHint",
+              "summary": "Short summary of the generated project",
+              "files": [
+                {
+                  "path": "relative/path/File.ext",
+                  "content": "full compilable file content"
+                }
+              ]
+            }
+        """.trimIndent()
     }
 
     private fun parseProjectOutput(
@@ -639,24 +464,26 @@ Include all core source, build/config files, and a concise README.md."""
         config: BuildConfigState,
         modelUsed: String
     ): SavedProject {
-        val fallbackName = config.projectName.trim().ifBlank { "Minx${config.mode.shortLabel}" }
+        val fallbackName = config.projectName.trim().ifBlank { "${config.mode.shortLabel}Project" }
+        val cleaned = stripCodeFences(rawText)
         val files = mutableListOf<GeneratedFile>()
-        var parsedName = fallbackName
-        var parsedDesc = config.summaryLine()
+        var name = fallbackName
+        var summary = "Generated with $modelUsed (${config.mode.title})"
 
         try {
-            val jsonCandidate = extractJsonObject(rawText)
-            if (jsonCandidate != null) {
-                val obj = JSONObject(jsonCandidate)
-                parsedName = obj.optString("name", fallbackName).ifBlank { fallbackName }
-                parsedDesc = obj.optString("description", parsedDesc).ifBlank { parsedDesc }
+            val jsonStart = cleaned.indexOf('{')
+            val jsonEnd = cleaned.lastIndexOf('}')
+            if (jsonStart >= 0 && jsonEnd > jsonStart) {
+                val obj = JSONObject(cleaned.substring(jsonStart, jsonEnd + 1))
+                name = obj.optString("name", fallbackName).trim().ifBlank { fallbackName }
+                summary = obj.optString("summary", summary).trim().ifBlank { summary }
                 val arr = obj.optJSONArray("files")
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
                         val fObj = arr.optJSONObject(i) ?: continue
                         val path = fObj.optString("path", "").trim()
                         val content = fObj.optString("content", "")
-                        if (path.isNotBlank()) {
+                        if (path.isNotEmpty()) {
                             files.add(GeneratedFile(path = path, content = content))
                         }
                     }
@@ -666,70 +493,72 @@ Include all core source, build/config files, and a concise README.md."""
         }
 
         if (files.isEmpty()) {
-            val codeRegex = Regex("```([a-zA-Z0-9_.-]*)\\n([\\s\\S]*?)```")
-            var counter = 1
-            codeRegex.findAll(rawText).forEach { match ->
-                val lang = match.groupValues[1].trim().ifBlank { "txt" }
-                val body = match.groupValues[2]
-                val ext = when (lang.lowercase(Locale.ROOT)) {
-                    "kotlin", "kt" -> "kt"
-                    "java" -> "java"
-                    "bash", "sh", "shell" -> "sh"
-                    "xml" -> "xml"
-                    "yaml", "yml" -> "yml"
-                    "json" -> "json"
-                    "gradle" -> "gradle.kts"
-                    "markdown", "md" -> "md"
-                    else -> "txt"
-                }
-                files.add(GeneratedFile("generated/file_$counter.$ext", body))
-                counter++
+            val ext = when (config.mode) {
+                BuildMode.SCRIPT -> "sh"
+                BuildMode.PLUGIN, BuildMode.MOD -> "java"
+                BuildMode.APP -> "kt"
+                BuildMode.LAUNCHER -> "kt"
             }
-        }
-
-        if (files.isEmpty()) {
-            files.add(GeneratedFile("OUTPUT.md", rawText))
+            files.add(
+                GeneratedFile(
+                    path = "README_OUTPUT.$ext",
+                    content = rawText.trim()
+                )
+            )
         }
 
         return SavedProject(
-            name = parsedName,
+            name = name,
             mode = config.mode,
-            summary = config.summaryLine(),
+            summary = summary,
             modelUsed = modelUsed,
-            prompt = config.prompt,
-            description = parsedDesc,
-            createdAt = nowTimestamp(),
+            createdAt = currentTimestamp(),
+            prompt = config.prompt.trim(),
             files = files
         )
     }
 
-    private fun extractJsonObject(raw: String): String? {
-        val trimmed = raw.trim()
-            .removePrefix("```json")
-            .removePrefix("```JSON")
-            .removePrefix("```")
-            .removeSuffix("```")
-            .trim()
-        val start = trimmed.indexOf('{')
-        val end = trimmed.lastIndexOf('}')
-        return if (start >= 0 && end > start) trimmed.substring(start, end + 1) else null
+    private fun stripCodeFences(text: String): String {
+        val trimmed = text.trim()
+        if (trimmed.startsWith("```")) {
+            val firstNewline = trimmed.indexOf('\n')
+            val withoutOpen = if (firstNewline >= 0) trimmed.substring(firstNewline + 1) else trimmed
+            return withoutOpen.removeSuffix("```").trim()
+        }
+        return trimmed
     }
 
-    private fun extractGeminiError(body: String, code: Int): String {
+    private fun extractGeneratedText(body: String): String {
         return try {
-            val msg = JSONObject(body).optJSONObject("error")?.optString("message", "")
-            if (!msg.isNullOrBlank()) "HTTP $code: $msg" else "HTTP $code"
-        } catch (_: Throwable) {
-            when (code) {
-                429 -> "HTTP 429 (Rate limit / Quota exceeded)"
-                503 -> "HTTP 503 (Service overloaded)"
-                500, 502, 504 -> "HTTP $code (Server error)"
-                else -> "HTTP $code"
+            val root = JSONObject(body)
+            val candidates = root.optJSONArray("candidates") ?: return ""
+            if (candidates.length() == 0) return ""
+            val content = candidates.optJSONObject(0)?.optJSONObject("content") ?: return ""
+            val parts = content.optJSONArray("parts") ?: return ""
+            buildString {
+                for (i in 0 until parts.length()) {
+                    val partText = parts.optJSONObject(i)?.optString("text", "").orEmpty()
+                    if (partText.isNotEmpty()) append(partText)
+                }
             }
+        } catch (_: Throwable) {
+            ""
         }
     }
 
-    private fun readStreamSafe(stream: InputStream?): String {
+    private fun extractApiError(body: String): String {
+        if (body.isBlank()) return "Unknown error"
+        return try {
+            val root = JSONObject(body)
+            root.optJSONObject("error")?.optString("message", "")
+                ?.takeIf { it.isNotBlank() }
+                ?: root.optString("message", body.take(240))
+        } catch (_: Throwable) {
+            body.take(240).replace('\n', ' ').trim()
+        }
+    }
+
+    private fun readStream(stream: InputStream?): String {
         if (stream == null) return ""
         return try {
             BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
@@ -738,9 +567,15 @@ Include all core source, build/config files, and a concise README.md."""
         }
     }
 
-    fun nowTimestamp(): String = try {
-        SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-    } catch (_: Throwable) {
-        "00:00:00"
+    private fun sanitizeRepoName(raw: String): String {
+        val cleaned = raw.trim()
+            .lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9._-]+"), "-")
+            .trim('-')
+        return cleaned.ifBlank { "minx-ai-project" }
+    }
+
+    private fun currentTimestamp(): String {
+        return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
     }
 }
