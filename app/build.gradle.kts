@@ -9,7 +9,7 @@ android {
     namespace = "com.minxaistudio.app"
     compileSdk = 35
 
-    val ciVersionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1) + 109
+    val ciVersionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1) + 110
 
     defaultConfig {
         applicationId = "com.minxaistudio.app"
@@ -87,4 +87,8 @@ dependencies {
     implementation(project(":shared"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
+    implementation(compose.runtime)
+    implementation(compose.foundation)
+    implementation(compose.material3)
+    implementation(compose.ui)
 }
