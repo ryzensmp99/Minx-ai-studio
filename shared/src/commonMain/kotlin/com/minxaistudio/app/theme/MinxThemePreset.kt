@@ -17,7 +17,19 @@ enum class MinxThemePreset(
     val secondaryColor: Color,
     val glowColor: Color,
     val surfaceColor: Color = Color(0xFF0F1422),
-    val backgroundColor: Color = Color(0xFF07090F)
+    val backgroundColor: Color = Color(0xFF07090F),
+    val tagline: String = displayName,
+    val background: Color = backgroundColor,
+    val surface: Color = surfaceColor,
+    val surfaceElevated: Color = Color(0xFF161D31),
+    val border: Color = Color(0x33FFFFFF),
+    val primaryNeon: Color = primaryColor,
+    val secondaryNeon: Color = secondaryColor,
+    val accentSuccess: Color = Color(0xFF10B981),
+    val accentWarning: Color = Color(0xFFF59E0B),
+    val accentError: Color = Color(0xFFEF4444),
+    val textPrimary: Color = Color(0xFFF8FAFC),
+    val textSecondary: Color = Color(0xFF94A3B8)
 ) {
     NEON_PURPLE(
         id = "neon_purple",
