@@ -9,7 +9,7 @@ android {
     namespace = "com.minxaistudio.app"
     compileSdk = 35
 
-    val ciVersionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+    val ciVersionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1) + 1
 
     defaultConfig {
         applicationId = "com.minxaistudio.app"
@@ -43,15 +43,20 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            isShrinkResources = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            if (hasKeystore) {
-                signingConfig = signingConfigs.getByName("fixed")
+            signingConfig = if (hasKeystore) {
+                signingConfigs.getByName("fixed")
+            } else {
+                signingConfigs.getByName("debug")
             }
         }
         debug {
+            isMinifyEnabled = false
+            isShrinkResources = false
             if (hasKeystore) {
                 signingConfig = signingConfigs.getByName("fixed")
             }
