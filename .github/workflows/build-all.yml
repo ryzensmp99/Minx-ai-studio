@@ -28,22 +28,25 @@ jobs:
           gradle-version: '8.9'
 
       - name: Decode Release Keystore
-        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 --decode > release.keystore
-          echo "KEYSTORE_FILE=${{ github.workspace }}/release.keystore" >> "$GITHUB_ENV"
-          echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
-          echo "KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
-          echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > release.keystore
+            echo "KEYSTORE_FILE=${{ github.workspace }}/release.keystore" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "No release keystore configured; building unsigned release APK."
+          fi
 
       - name: Ensure Gradle Wrapper Executable
         run: |
-          if [ ! -f ./gradlew ]; then
+          if [ ! -f ./gradlew ] || [ ! -f ./gradle/wrapper/gradle-wrapper.jar ]; then
             gradle wrapper --gradle-version 8.9 --no-daemon
           fi
           chmod +x gradlew
@@ -90,17 +93,27 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
-            choco install wixtoolset -y --no-progress
             $wixDirs = @(
               "C:\Program Files (x86)\WiX Toolset v3.14\bin",
               "C:\Program Files (x86)\WiX Toolset v3.11\bin",
               "C:\Program Files\WiX Toolset v3.14\bin",
               "C:\Program Files\WiX Toolset v3.11\bin"
             )
+            $found = $false
             foreach ($dir in $wixDirs) {
               if (Test-Path (Join-Path $dir "candle.exe")) {
                 Add-Content -Path $env:GITHUB_PATH -Value $dir
+                $found = $true
                 break
+              }
+            }
+            if (-not $found) {
+              choco install wixtoolset -y --no-progress
+              foreach ($dir in $wixDirs) {
+                if (Test-Path (Join-Path $dir "candle.exe")) {
+                  Add-Content -Path $env:GITHUB_PATH -Value $dir
+                  break
+                }
               }
             }
           }
@@ -108,7 +121,7 @@ jobs:
       - name: Build Windows EXE
         shell: pwsh
         run: |
-          if (Test-Path .\gradlew.bat) {
+          if ((Test-Path .\gradlew.bat) -and (Test-Path .\gradle\wrapper\gradle-wrapper.jar)) {
             .\gradlew.bat :desktopApp:packageExe --no-daemon --stacktrace
           } else {
             gradle :desktopApp:packageExe --no-daemon --stacktrace
