@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.MinxAIStudio" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#07090F</item>
+        <item name="android:statusBarColor">#07090F</item>
+        <item name="android:navigationBarColor">#0E131F</item>
+    </style>
+</resources>
