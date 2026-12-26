@@ -5,19 +5,16 @@ import android.content.SharedPreferences
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.RippleDrawable
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewGroup
-import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 
 enum class AccentPreset(
     val id: String,
@@ -82,7 +79,9 @@ enum class BuildStatus(val label: String, val color: Int, val bgColor: Int) {
 
     companion object {
         fun fromName(name: String?): BuildStatus =
-            entries.firstOrNull { it.name.equals(name, ignoreCase = true) || it.label.equals(name, ignoreCase = true) } ?: READY
+            entries.firstOrNull {
+                it.name.equals(name, ignoreCase = true) || it.label.equals(name, ignoreCase = true)
+            } ?: READY
     }
 }
 
@@ -108,20 +107,12 @@ data class ProjectEntry(
     val screens: List<PreviewScreenSpec>
 ) {
     fun githubUrl(): String = "https://github.com/$repoFullName"
-    fun actionsUrl(): String = "https://github.com/$repoFullName/actions"
 }
 
-data class DetectedDiagnostics(
-    val githubTokenConnected: Boolean,
-    val githubTokenLabel: String,
-    val geminiKeyCount: Int,
-    val detectedRepos: List<String>,
-    val scannedPrefsCount: Int
-)
+class LiquidGlassPrefs(context: Context) {
 
-class LiquidGlassPrefs(private val context: Context) {
-
-    private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     var accentPreset: AccentPreset
         get() = AccentPreset.fromId(prefs.getString(KEY_ACCENT, AccentPreset.CYAN.id))
@@ -136,354 +127,213 @@ class LiquidGlassPrefs(private val context: Context) {
         set(value) = prefs.edit().putString(KEY_INTENSITY, value.id).apply()
 
     var ambientOverlayEnabled: Boolean
-        get() = prefs.getBoolean(KEY_AMBIENT_OVERLAY, true)
-        set(value) = prefs.edit().putBoolean(KEY_AMBIENT_OVERLAY, value).apply()
+        get() = prefs.getBoolean(KEY_AMBIENT, true)
+        set(value) = prefs.edit().putBoolean(KEY_AMBIENT, value).apply()
 
-    var modelFallbackChain: List<String>
-        get() {
-            val raw = prefs.getString(KEY_MODEL_CHAIN, null)
-            if (raw.isNullOrBlank()) return DEFAULT_MODELS
-            return raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { DEFAULT_MODELS }
-        }
-        set(value) = prefs.edit().putString(KEY_MODEL_CHAIN, value.joinToString(",")).apply()
-
-    fun loadProjects(diagnostics: DetectedDiagnostics): List<ProjectEntry> {
-        val custom = loadCustomProjects()
-        val defaults = mutableListOf(buildPrimaryStudioProject())
-        val existingRepos = (defaults + custom).map { it.repoFullName.lowercase() }.toMutableSet()
-
-        val discovered = diagnostics.detectedRepos
-            .filter { existingRepos.add(it.lowercase()) }
-            .take(8)
-            .mapIndexed { idx, repo ->
-                val shortName = repo.substringAfter("/").replace('-', ' ').replace('_', ' ')
-                    .split(" ").filter { it.isNotBlank() }
-                    .joinToString(" ") { word -> word.replaceFirstChar { it.uppercaseChar() } }
-                    .ifBlank { repo }
-                ProjectEntry(
-                    id = "discovered_$idx",
-                    name = shortName,
-                    description = "Synced repository detected from Minx AI Studio workspace storage.",
-                    repoFullName = repo,
-                    platform = "Android",
-                    status = BuildStatus.READY,
-                    fileCount = 18 + (idx * 3),
-                    branch = "main",
-                    updatedAt = "Synced",
-                    keyFiles = listOf(
-                        "app/build.gradle.kts",
-                        "app/src/main/AndroidManifest.xml",
-                        "app/src/main/kotlin/MainActivity.kt",
-                        ".github/workflows/build.yml"
-                    ),
-                    screens = buildGenericScreens(shortName, repo)
-                )
-            }
-
-        return defaults + custom + discovered
+    fun resetDefaults() {
+        prefs.edit()
+            .putString(KEY_ACCENT, AccentPreset.CYAN.id)
+            .putString(KEY_BACKDROP, BackdropStyle.AURORA.id)
+            .putString(KEY_INTENSITY, AnimationIntensity.MEDIUM.id)
+            .putBoolean(KEY_AMBIENT, true)
+            .apply()
     }
 
-    fun addCustomProject(name: String, repo: String, platform: String, fileCount: Int): ProjectEntry {
-        val cleanRepo = repo.trim().removePrefix("https://github.com/").removeSuffix("/")
-            .ifBlank { "ryzensmp99/${name.trim().replace(" ", "-")}" }
-        val entry = ProjectEntry(
-            id = "custom_${System.currentTimeMillis()}",
-            name = name.trim().ifBlank { cleanRepo.substringAfter("/") },
-            description = "Pinned project in your Liquid Glass workspace with quick actions and UI preview.",
-            repoFullName = cleanRepo,
-            platform = platform,
-            status = BuildStatus.READY,
-            fileCount = fileCount.coerceAtLeast(1),
-            branch = "main",
-            updatedAt = "Just now",
-            keyFiles = when (platform.lowercase()) {
-                "desktop" -> listOf(
-                    "build.gradle.kts",
-                    "desktop/src/main/kotlin/Main.kt",
-                    "shared/src/commonMain/kotlin/App.kt",
-                    ".github/workflows/build-all.yml"
-                )
-                "web" -> listOf(
-                    "index.html",
-                    "src/App.tsx",
-                    "src/styles/glass.css",
-                    "package.json"
-                )
-                else -> listOf(
-                    "app/build.gradle.kts",
-                    "app/src/main/AndroidManifest.xml",
-                    "app/src/main/kotlin/MainActivity.kt",
-                    ".github/workflows/build.yml"
-                )
-            },
-            screens = buildGenericScreens(name.trim().ifBlank { cleanRepo }, cleanRepo)
-        )
-        val list = loadCustomProjects().toMutableList()
-        list.add(0, entry)
-        saveCustomProjects(list)
-        return entry
-    }
-
-    fun removeCustomProject(id: String) {
-        val list = loadCustomProjects().filterNot { it.id == id }
-        saveCustomProjects(list)
-    }
-
-    private fun loadCustomProjects(): List<ProjectEntry> {
-        val raw = prefs.getString(KEY_CUSTOM_PROJECTS, null) ?: return emptyList()
-        return try {
+    fun loadProjects(): List<ProjectEntry> {
+        val raw = prefs.getString(KEY_PROJECTS_JSON, null)
+        if (raw.isNullOrBlank()) return defaultProjects()
+        return runCatching {
             val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    val name = obj.optString("name", "Project")
-                    val repo = obj.optString("repo", "ryzensmp99/Minx-AI-Studio")
-                    val platform = obj.optString("platform", "Android")
-                    val files = obj.optInt("fileCount", 16)
-                    val status = BuildStatus.fromName(obj.optString("status", "READY"))
-                    val keyFilesArr = obj.optJSONArray("keyFiles")
-                    val keyFiles = if (keyFilesArr != null) {
-                        List(keyFilesArr.length()) { idx -> keyFilesArr.optString(idx) }.filter { it.isNotBlank() }
-                    } else {
-                        listOf("app/build.gradle.kts", "app/src/main/AndroidManifest.xml")
-                    }
-                    add(
-                        ProjectEntry(
-                            id = obj.optString("id", "custom_$i"),
-                            name = name,
-                            description = obj.optString("description", "Pinned Liquid Glass project."),
-                            repoFullName = repo,
-                            platform = platform,
-                            status = status,
-                            fileCount = files,
-                            branch = obj.optString("branch", "main"),
-                            updatedAt = obj.optString("updatedAt", "Saved"),
-                            keyFiles = keyFiles,
-                            screens = buildGenericScreens(name, repo)
-                        )
-                    )
+                    add(parseProject(arr.getJSONObject(i)))
                 }
-            }
-        } catch (_: Throwable) {
-            emptyList()
-        }
+            }.ifEmpty { defaultProjects() }
+        }.getOrElse { defaultProjects() }
     }
 
-    private fun saveCustomProjects(projects: List<ProjectEntry>) {
+    fun saveProjects(projects: List<ProjectEntry>) {
         val arr = JSONArray()
-        projects.forEach { p ->
-            val obj = JSONObject()
-            obj.put("id", p.id)
-            obj.put("name", p.name)
-            obj.put("description", p.description)
-            obj.put("repo", p.repoFullName)
-            obj.put("platform", p.platform)
-            obj.put("status", p.status.name)
-            obj.put("fileCount", p.fileCount)
-            obj.put("branch", p.branch)
-            obj.put("updatedAt", p.updatedAt)
-            obj.put("keyFiles", JSONArray(p.keyFiles))
-            arr.put(obj)
-        }
-        prefs.edit().putString(KEY_CUSTOM_PROJECTS, arr.toString()).apply()
+        projects.forEach { arr.put(toJson(it)) }
+        prefs.edit().putString(KEY_PROJECTS_JSON, arr.toString()).apply()
     }
 
-    fun inspectStorageDiagnostics(): DetectedDiagnostics {
-        var githubConnected = false
-        var githubHint = "Configure in Studio"
-        val geminiKeys = mutableSetOf<String>()
-        val repos = linkedSetOf<String>()
-        var scanned = 0
-
-        val repoRegex = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-        val aiZaRegex = Regex("AIza[0-9A-Za-z_\\-]{20,}")
-        val ghTokenRegex = Regex("(ghp_|gho_|ghu_|ghs_|github_pat_)[0-9A-Za-z_]{16,}")
-
-        try {
-            val prefsDir = File(context.applicationInfo.dataDir, "shared_prefs")
-            if (prefsDir.exists() && prefsDir.isDirectory) {
-                val files = prefsDir.listFiles { f -> f.isFile && f.name.endsWith(".xml") } ?: emptyArray()
-                for (file in files) {
-                    val prefName = file.name.removeSuffix(".xml")
-                    if (prefName == PREFS_NAME) continue
-                    scanned++
-                    val otherPrefs = try {
-                        context.getSharedPreferences(prefName, Context.MODE_PRIVATE)
-                    } catch (_: Throwable) {
-                        continue
-                    }
-                    val entries = try {
-                        otherPrefs.all
-                    } catch (_: Throwable) {
-                        continue
-                    }
-                    for ((key, rawValue) in entries) {
-                        val k = key.lowercase()
-                        val v = rawValue?.toString() ?: continue
-                        if (v.isBlank()) continue
-
-                        if (!githubConnected && (ghTokenRegex.containsMatchIn(v) ||
-                                ((k.contains("github") || k.contains("gh_")) && k.contains("token") && v.length >= 16))
-                        ) {
-                            githubConnected = true
-                            val tail = if (v.length >= 4) v.takeLast(4) else "ok"
-                            githubHint = "Connected (••••$tail)"
-                        }
-
-                        aiZaRegex.findAll(v).forEach { match ->
-                            geminiKeys.add(match.value.takeLast(6))
-                        }
-                        if (geminiKeys.isEmpty() && k.contains("gemini") && k.contains("key") && v.length >= 20) {
-                            geminiKeys.add(v.takeLast(6))
-                        }
-
-                        val trimmed = v.trim()
-                        if (repoRegex.matches(trimmed) &&
-                            !trimmed.startsWith("http") &&
-                            !trimmed.contains("//") &&
-                            !trimmed.endsWith(".xml") &&
-                            !trimmed.endsWith(".kt") &&
-                            trimmed.length in 5..80
-                        ) {
-                            repos.add(trimmed)
-                        }
+    private fun parseProject(obj: JSONObject): ProjectEntry {
+        val keyFiles = mutableListOf<String>()
+        val filesArr = obj.optJSONArray("keyFiles")
+        if (filesArr != null) {
+            for (i in 0 until filesArr.length()) {
+                keyFiles.add(filesArr.optString(i))
+            }
+        }
+        val screens = mutableListOf<PreviewScreenSpec>()
+        val screensArr = obj.optJSONArray("screens")
+        if (screensArr != null) {
+            for (i in 0 until screensArr.length()) {
+                val s = screensArr.getJSONObject(i)
+                val cards = mutableListOf<Pair<String, String>>()
+                val cardsArr = s.optJSONArray("cards")
+                if (cardsArr != null) {
+                    for (j in 0 until cardsArr.length()) {
+                        val c = cardsArr.getJSONObject(j)
+                        cards.add(c.optString("title") to c.optString("body"))
                     }
                 }
+                screens.add(
+                    PreviewScreenSpec(
+                        id = s.optString("id", "screen_$i"),
+                        title = s.optString("title", "Preview"),
+                        subtitle = s.optString("subtitle", ""),
+                        highlightChip = s.optString("highlightChip", "Live"),
+                        cards = cards
+                    )
+                )
             }
-        } catch (_: Throwable) {
         }
-
-        return DetectedDiagnostics(
-            githubTokenConnected = githubConnected,
-            githubTokenLabel = githubHint,
-            geminiKeyCount = geminiKeys.size,
-            detectedRepos = repos.toList(),
-            scannedPrefsCount = scanned
+        return ProjectEntry(
+            id = obj.optString("id", "project"),
+            name = obj.optString("name", "Untitled"),
+            description = obj.optString("description", ""),
+            repoFullName = obj.optString("repoFullName", "minx-ai/studio"),
+            platform = obj.optString("platform", "Android"),
+            status = BuildStatus.fromName(obj.optString("status", BuildStatus.READY.name)),
+            fileCount = obj.optInt("fileCount", 0),
+            branch = obj.optString("branch", "main"),
+            updatedAt = obj.optString("updatedAt", "Just now"),
+            keyFiles = keyFiles,
+            screens = screens
         )
     }
 
-    fun buildPrimaryStudioProject(): ProjectEntry = ProjectEntry(
-        id = "minx_ai_studio_core",
-        name = "Minx AI Studio",
-        description = "Liquid Glass AI app studio with GitHub CI/CD builds, multi-model Gemini fallback, and in-app preview.",
-        repoFullName = "ryzensmp99/Minx-AI-Studio",
-        platform = "Android + Desktop",
-        status = BuildStatus.SUCCESS,
-        fileCount = 31,
-        branch = "main",
-        updatedAt = "Active",
-        keyFiles = listOf(
-            "app/build.gradle.kts",
-            "app/src/main/kotlin/com/minxaistudio/app/MainActivity.kt",
-            "app/src/main/kotlin/com/minxaistudio/app/glass/LiquidGlassConfig.kt",
-            "app/src/main/kotlin/com/minxaistudio/app/glass/AnimatedBackdropView.kt",
-            "app/src/main/kotlin/com/minxaistudio/app/glass/InAppPreviewSheet.kt",
-            "app/src/main/kotlin/com/minxaistudio/app/glass/StudioGlassOverlay.kt",
-            ".github/workflows/build-all.yml",
-            ".github/workflows/build.yml"
-        ),
-        screens = listOf(
-            PreviewScreenSpec(
-                id = "projects",
-                title = "Projects",
-                subtitle = "Glassmorphic Repo Hub",
-                highlightChip = "Search & Quick Actions",
-                cards = listOf(
-                    "Minx AI Studio" to "Android + Desktop • 31 files • Success",
-                    "Quick Actions" to "Open in Build • Live Logs • GitHub • Preview"
-                )
-            ),
-            PreviewScreenSpec(
-                id = "live",
-                title = "Live Build",
-                subtitle = "CI Pipeline & Logs",
-                highlightChip = "Green Check Ready",
-                cards = listOf(
-                    "GitHub Actions" to "assembleRelease • Signed APK verified",
-                    "In-App Preview" to "Glowing Preview UI sheet unlocked"
-                )
-            ),
-            PreviewScreenSpec(
-                id = "settings",
-                title = "Settings",
-                subtitle = "Liquid Glass Customizer",
-                highlightChip = "5 Animated Backdrops",
-                cards = listOf(
-                    "Appearance" to "Accent Color • Snow / Stars / Aurora / Particles",
-                    "AI & GitHub" to "Gemini Fallback Chain • Token Status"
-                )
-            ),
-            PreviewScreenSpec(
-                id = "preview",
-                title = "Preview UI",
-                subtitle = "Phone & Desktop Mockup",
-                highlightChip = "Interactive Sheet",
-                cards = listOf(
-                    "Device Frames" to "Switch cleanly between Phone & Desktop views",
-                    "File Summary" to "Module breakdown & build status pill"
-                )
+    private fun toJson(project: ProjectEntry): JSONObject {
+        val filesArr = JSONArray()
+        project.keyFiles.forEach { filesArr.put(it) }
+        val screensArr = JSONArray()
+        project.screens.forEach { s ->
+            val cardsArr = JSONArray()
+            s.cards.forEach { (title, body) ->
+                cardsArr.put(JSONObject().put("title", title).put("body", body))
+            }
+            screensArr.put(
+                JSONObject()
+                    .put("id", s.id)
+                    .put("title", s.title)
+                    .put("subtitle", s.subtitle)
+                    .put("highlightChip", s.highlightChip)
+                    .put("cards", cardsArr)
             )
-        )
-    )
-
-    private fun buildGenericScreens(name: String, repo: String): List<PreviewScreenSpec> = listOf(
-        PreviewScreenSpec(
-            id = "home",
-            title = "Home",
-            subtitle = name,
-            highlightChip = repo,
-            cards = listOf(
-                "Hero Glass Card" to "Primary action CTA & live status header",
-                "Quick Summary" to "Recent activity & cloud sync state"
-            )
-        ),
-        PreviewScreenSpec(
-            id = "feed",
-            title = "Workspace",
-            subtitle = "Core Features",
-            highlightChip = "Interactive View",
-            cards = listOf(
-                "Module Cards" to "Organized glass list with search filter",
-                "Actions" to "Open, share, and inspect details"
-            )
-        ),
-        PreviewScreenSpec(
-            id = "settings",
-            title = "Settings",
-            subtitle = "Theme & Config",
-            highlightChip = "Liquid Glass",
-            cards = listOf(
-                "Accent & Motion" to "Adaptive colors & smooth transitions",
-                "About" to "Version info & diagnostics"
-            )
-        )
-    )
+        }
+        return JSONObject()
+            .put("id", project.id)
+            .put("name", project.name)
+            .put("description", project.description)
+            .put("repoFullName", project.repoFullName)
+            .put("platform", project.platform)
+            .put("status", project.status.name)
+            .put("fileCount", project.fileCount)
+            .put("branch", project.branch)
+            .put("updatedAt", project.updatedAt)
+            .put("keyFiles", filesArr)
+            .put("screens", screensArr)
+    }
 
     companion object {
         private const val PREFS_NAME = "minx_liquid_glass_prefs"
         private const val KEY_ACCENT = "accent_preset"
         private const val KEY_BACKDROP = "backdrop_style"
         private const val KEY_INTENSITY = "animation_intensity"
-        private const val KEY_AMBIENT_OVERLAY = "ambient_overlay_enabled"
-        private const val KEY_MODEL_CHAIN = "gemini_model_chain"
-        private const val KEY_CUSTOM_PROJECTS = "custom_projects_json"
+        private const val KEY_AMBIENT = "ambient_overlay_enabled"
+        private const val KEY_PROJECTS_JSON = "projects_json"
 
-        val DEFAULT_MODELS = listOf(
-            "gemini-2.5-pro",
-            "gemini-2.5-flash",
-            "gemini-2.0-flash",
-            "gemini-1.5-flash"
+        fun defaultProjects(): List<ProjectEntry> = listOf(
+            ProjectEntry(
+                id = "minx-ai-studio",
+                name = "Minx AI Studio",
+                description = "Liquid glass multi-platform AI builder for Android and desktop workflows.",
+                repoFullName = "minx-ai/Minx-ai-studio",
+                platform = "Android",
+                status = BuildStatus.SUCCESS,
+                fileCount = 42,
+                branch = "main",
+                updatedAt = "2m ago",
+                keyFiles = listOf("MainActivity.kt", "LiquidGlassConfig.kt", "StudioGlassOverlay.kt", "AnimatedBackdropView.kt"),
+                screens = listOf(
+                    PreviewScreenSpec(
+                        id = "workspace",
+                        title = "Studio Workspace",
+                        subtitle = "Prompt, inspect builds, and preview live UI screens.",
+                        highlightChip = "AI Ready",
+                        cards = listOf(
+                            "Prompt Engine" to "Context-aware generation with automated repair loop.",
+                            "Build Pipeline" to "Signed Android APK & desktop packaging via GitHub Actions.",
+                            "Liquid Glass UI" to "Dynamic aurora, stars, snow, and particle backdrops."
+                        )
+                    ),
+                    PreviewScreenSpec(
+                        id = "builds",
+                        title = "CI Build Monitor",
+                        subtitle = "Live workflow status and signed artifact verification.",
+                        highlightChip = "Green Build",
+                        cards = listOf(
+                            "Gradle Compile" to "Kotlin 17 target with Compose compiler plugin.",
+                            "APK Verification" to "Signature and archive integrity checks enabled."
+                        )
+                    )
+                )
+            ),
+            ProjectEntry(
+                id = "nebula-notes",
+                name = "Nebula Notes",
+                description = "Offline-first frosted glass markdown workspace with smart tagging.",
+                repoFullName = "minx-ai/nebula-notes",
+                platform = "Multiplatform",
+                status = BuildStatus.READY,
+                fileCount = 28,
+                branch = "main",
+                updatedAt = "1h ago",
+                keyFiles = listOf("App.kt", "NoteStore.kt", "EditorPane.kt"),
+                screens = listOf(
+                    PreviewScreenSpec(
+                        id = "notes",
+                        title = "Quick Capture",
+                        subtitle = "Instant encrypted notes synced across devices.",
+                        highlightChip = "Offline First",
+                        cards = listOf(
+                            "Daily Log" to "Structured markdown timeline with pinned tasks.",
+                            "Smart Search" to "Fuzzy matching across titles, tags, and snippets."
+                        )
+                    )
+                )
+            ),
+            ProjectEntry(
+                id = "pulse-dashboard",
+                name = "Pulse Metrics",
+                description = "Real-time desktop & web analytics board with glowing alert states.",
+                repoFullName = "minx-ai/pulse-metrics",
+                platform = "Web",
+                status = BuildStatus.BUILDING,
+                fileCount = 19,
+                branch = "dev",
+                updatedAt = "15m ago",
+                keyFiles = listOf("index.html", "metrics.ts", "theme.css"),
+                screens = listOf(
+                    PreviewScreenSpec(
+                        id = "overview",
+                        title = "Live Telemetry",
+                        subtitle = "Streaming build latency and runtime diagnostics.",
+                        highlightChip = "Streaming",
+                        cards = listOf(
+                            "Latency P95" to "118ms average across recent deployments.",
+                            "Error Budget" to "99.94% healthy runs over the last 7 days."
+                        )
+                    )
+                )
+            )
         )
     }
 }
 
 object GlassUiKit {
-
-    val TEXT_PRIMARY = Color.parseColor("#F8FAFC")
-    val TEXT_SECONDARY = Color.parseColor("#B8C4DC")
-    val TEXT_MUTED = Color.parseColor("#7B8AA8")
-    val SHEET_BG_TOP = Color.parseColor("#E80A1022")
-    val SHEET_BG_BOTTOM = Color.parseColor("#F205070F")
 
     fun dp(context: Context, value: Float): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics).toInt()
@@ -494,144 +344,126 @@ object GlassUiKit {
     fun withAlpha(color: Int, alpha: Int): Int =
         Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
 
-    fun glassCardDrawable(
+    fun glassCard(
         context: Context,
-        accent: AccentPreset,
-        radiusDp: Float = 20f,
-        fillAlpha: Int = 30,
-        strokeAlpha: Int = 72,
-        highlightAccentBorder: Boolean = false
-    ): LayerDrawable {
-        val radius = dpF(context, radiusDp)
-        val base = GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(
-                Color.argb(fillAlpha + 14, 255, 255, 255),
-                Color.argb(fillAlpha, 18, 28, 56),
-                Color.argb(fillAlpha + 8, 9, 13, 28)
-            )
-        ).apply {
-            cornerRadius = radius
-            val borderColor = if (highlightAccentBorder) {
-                withAlpha(accent.primaryColor, (strokeAlpha + 70).coerceAtMost(210))
-            } else {
-                Color.argb(strokeAlpha, 210, 228, 255)
-            }
-            setStroke(dp(context, 1f).coerceAtLeast(1), borderColor)
-        }
-
-        val sheen = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(
-                Color.argb(38, 255, 255, 255),
-                Color.argb(0, 255, 255, 255)
-            )
-        ).apply {
-            cornerRadius = radius
-        }
-
-        return LayerDrawable(arrayOf(base, sheen)).apply {
-            setLayerInset(1, dp(context, 1f), dp(context, 1f), dp(context, 1f), dp(context, 18f))
-        }
+        radiusDp: Float = 18f,
+        strokeColor: Int = Color.argb(54, 255, 255, 255),
+        topColor: Int = Color.argb(202, 17, 25, 48),
+        bottomColor: Int = Color.argb(220, 9, 13, 28)
+    ): GradientDrawable = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(topColor, bottomColor)
+    ).apply {
+        cornerRadius = dpF(context, radiusDp)
+        setStroke(dp(context, 1f).coerceAtLeast(1), strokeColor)
     }
 
-    fun glowButtonDrawable(
+    fun accentGradient(
         context: Context,
         accent: AccentPreset,
         radiusDp: Float = 14f,
-        solid: Boolean = true
+        alpha: Int = 235
+    ): GradientDrawable = GradientDrawable(
+        GradientDrawable.Orientation.LEFT_RIGHT,
+        intArrayOf(
+            withAlpha(accent.primaryColor, alpha),
+            withAlpha(accent.secondaryColor, alpha)
+        )
+    ).apply {
+        cornerRadius = dpF(context, radiusDp)
+    }
+
+    fun pill(
+        context: Context,
+        fillColor: Int,
+        strokeColor: Int,
+        strokeWidthDp: Float = 1f,
+        radiusDp: Float = 99f
+    ): GradientDrawable = GradientDrawable().apply {
+        cornerRadius = dpF(context, radiusDp)
+        setColor(fillColor)
+        setStroke(dp(context, strokeWidthDp).coerceAtLeast(1), strokeColor)
+    }
+
+    fun ripple(
+        context: Context,
+        content: Drawable,
+        rippleColor: Int = Color.argb(65, 255, 255, 255),
+        radiusDp: Float = 14f
     ): RippleDrawable {
-        val radius = dpF(context, radiusDp)
-        val bg = if (solid) {
-            GradientDrawable(
-                GradientDrawable.Orientation.LR,
-                intArrayOf(accent.primaryColor, accent.secondaryColor)
-            ).apply {
-                cornerRadius = radius
-                setStroke(dp(context, 1f).coerceAtLeast(1), Color.argb(120, 255, 255, 255))
-            }
+        val mask = GradientDrawable().apply {
+            cornerRadius = dpF(context, radiusDp)
+            setColor(Color.WHITE)
+        }
+        return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
+    }
+
+    fun text(
+        context: Context,
+        value: String,
+        sizeSp: Float = 14f,
+        color: Int = Color.WHITE,
+        bold: Boolean = false,
+        maxLines: Int = Int.MAX_VALUE
+    ): TextView = TextView(context).apply {
+        text = value
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
+        setTextColor(color)
+        typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        this.maxLines = maxLines
+        includeFontPadding = false
+    }
+
+    fun chip(
+        context: Context,
+        label: String,
+        textColor: Int,
+        bgColor: Int,
+        strokeColor: Int = withAlpha(textColor, 95)
+    ): TextView = text(context, label, sizeSp = 11f, color = textColor, bold = true).apply {
+        gravity = Gravity.CENTER
+        background = pill(context, bgColor, strokeColor)
+        setPadding(dp(context, 10f), dp(context, 5f), dp(context, 10f), dp(context, 5f))
+    }
+
+    fun actionButton(
+        context: Context,
+        label: String,
+        accent: AccentPreset,
+        primary: Boolean = false,
+        onClick: () -> Unit
+    ): TextView = text(
+        context,
+        label,
+        sizeSp = 12.5f,
+        color = if (primary) Color.parseColor("#040812") else Color.WHITE,
+        bold = true
+    ).apply {
+        gravity = Gravity.CENTER
+        val bg = if (primary) {
+            accentGradient(context, accent, radiusDp = 12f)
         } else {
-            GradientDrawable().apply {
-                cornerRadius = radius
-                setColor(withAlpha(accent.primaryColor, 34))
-                setStroke(dp(context, 1f).coerceAtLeast(1), withAlpha(accent.primaryColor, 135))
-            }
+            pill(
+                context,
+                Color.argb(46, 255, 255, 255),
+                withAlpha(accent.primaryColor, 95),
+                radiusDp = 12f
+            )
         }
-        val mask = GradientDrawable().apply {
-            cornerRadius = radius
-            setColor(Color.WHITE)
-        }
-        return RippleDrawable(ColorStateList.valueOf(Color.argb(66, 255, 255, 255)), bg, mask)
+        background = ripple(context, bg, withAlpha(accent.primaryColor, 85), radiusDp = 12f)
+        setPadding(dp(context, 14f), dp(context, 10f), dp(context, 14f), dp(context, 10f))
+        setOnClickListener { onClick() }
+        attachPressScale(this)
     }
 
-    fun ghostButtonDrawable(context: Context, radiusDp: Float = 12f): RippleDrawable {
-        val radius = dpF(context, radiusDp)
-        val bg = GradientDrawable().apply {
-            cornerRadius = radius
-            setColor(Color.argb(26, 255, 255, 255))
-            setStroke(dp(context, 1f).coerceAtLeast(1), Color.argb(58, 255, 255, 255))
-        }
-        val mask = GradientDrawable().apply {
-            cornerRadius = radius
-            setColor(Color.WHITE)
-        }
-        return RippleDrawable(ColorStateList.valueOf(Color.argb(46, 255, 255, 255)), bg, mask)
-    }
-
-    fun pill(context: Context, text: String, textColor: Int, bgColor: Int, borderColor: Int? = null): TextView {
-        return TextView(context).apply {
-            this.text = text
-            setTextColor(textColor)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            gravity = Gravity.CENTER
-            setPadding(dp(context, 9f), dp(context, 3.5f), dp(context, 9f), dp(context, 3.5f))
-            background = GradientDrawable().apply {
-                cornerRadius = dpF(context, 999f)
-                setColor(bgColor)
-                if (borderColor != null) {
-                    setStroke(dp(context, 1f).coerceAtLeast(1), borderColor)
-                }
-            }
-            maxLines = 1
-        }
-    }
-
-    fun label(context: Context, text: String, sizeSp: Float, color: Int, bold: Boolean = false): TextView {
-        return TextView(context).apply {
-            this.text = text
-            setTextColor(color)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
-            typeface = if (bold) {
-                Typeface.create("sans-serif-medium", Typeface.BOLD)
-            } else {
-                Typeface.create("sans-serif", Typeface.NORMAL)
-            }
-        }
-    }
-
-    fun spaceH(context: Context, widthDp: Float): View =
-        View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(context, widthDp), 1) }
-
-    fun spaceV(context: Context, heightDp: Float): View =
-        View(context).apply { layoutParams = LinearLayout.LayoutParams(1, dp(context, heightDp)) }
-
-    fun attachPressFeedback(view: View) {
+    fun attachPressScale(view: View) {
         view.setOnTouchListener { v, event ->
             when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.96f).scaleY(0.96f).setDuration(90).start()
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
+                MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.96f).scaleY(0.96f).setDuration(90L).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
             }
             false
         }
     }
-
-    fun matchWrap(topDp: Float = 0f, bottomDp: Float = 0f): LinearLayout.LayoutParams =
-        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = 0
-            bottomMargin = 0
-            if (topDp != 0f || bottomDp != 0f) {
-                setMargins(0, topDp.toInt(), 0, bottomDp.toInt())
-            }
-        }
 }
