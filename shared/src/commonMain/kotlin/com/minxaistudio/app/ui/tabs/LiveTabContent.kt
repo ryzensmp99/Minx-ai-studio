@@ -37,15 +37,21 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.minxaistudio.app.state.ConsoleLogEntry
 import com.minxaistudio.app.state.LogLevel
 import com.minxaistudio.app.state.StudioStateHolder
 import com.minxaistudio.app.state.StudioUiState
@@ -61,18 +67,25 @@ fun LiveTabContent(
     val neon = MinxNeonTheme.colors
     val autoHeal = state.autoHeal
     val listState = rememberLazyListState()
+    var clearedOffset by remember { mutableStateOf(0) }
 
-    // Auto-scroll terminal logs to latest item on new additions
     LaunchedEffect(state.logs.size) {
-        if (state.logs.isNotEmpty()) {
-            listState.animateScrollToItem(state.logs.size - 1)
+        if (state.logs.size < clearedOffset) {
+            clearedOffset = 0
         }
     }
 
-    // Blinking indicator animation for active model
+    val visibleLogs = state.logs.drop(clearedOffset.coerceAtMost(state.logs.size))
+
+    LaunchedEffect(visibleLogs.size) {
+        if (visibleLogs.isNotEmpty()) {
+            listState.animateScrollToItem(visibleLogs.size - 1)
+        }
+    }
+
     val blinkInfinite = rememberInfiniteTransition(label = "modelBlink")
     val blinkAlpha by blinkInfinite.animateFloat(
-        initialValue = 0.2f,
+        initialValue = 0.25f,
         targetValue = 1.0f,
         animationSpec = infiniteRepeatable(
             animation = tween(650, easing = FastOutSlowInEasing),
@@ -80,6 +93,36 @@ fun LiveTabContent(
         ),
         label = "blinkAlpha"
     )
+    val pulseScale by blinkInfinite.animateFloat(
+        initialValue = 0.94f,
+        targetValue = 1.08f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(750, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulseScale"
+    )
+
+    val statusColor = when {
+        autoHeal.isSuccess -> Color(0xFF10B981)
+        autoHeal.isFailed -> Color(0xFFEF4444)
+        autoHeal.isHealingActive || state.isPipelineRunning -> neon.primary
+        else -> neon.textSecondary
+    }
+
+    val statusIcon = when {
+        autoHeal.isSuccess -> Icons.Default.CheckCircle
+        autoHeal.isFailed -> Icons.Default.Cancel
+        else -> Icons.Default.Sync
+    }
+
+    val statusTitle = when {
+        autoHeal.isSuccess -> "AUTONOMOUS BUILD VERIFIED"
+        autoHeal.isFailed -> "PIPELINE HALTED"
+        autoHeal.isHealingActive -> "AUTO-HEAL LOOP ACTIVE"
+        state.isPipelineRunning -> "PIPELINE EXECUTING"
+        else -> "MONITORING STANDBY"
+    }
 
     Column(
         modifier = Modifier
@@ -87,7 +130,6 @@ fun LiveTabContent(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Live Monitoring Card
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -97,22 +139,25 @@ fun LiveTabContent(
                 .padding(14.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                // Status row
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = statusIcon,
+                            contentDescription = null,
+                            tint = statusColor,
                             modifier = Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(if (state.isPipelineRunning) neon.primary.copy(alpha = blinkAlpha) else Color(0xFF10B981))
+                                .size(18.dp)
+                                .scale(if (autoHeal.isHealingActive || state.isPipelineRunning) pulseScale else 1f)
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (state.isPipelineRunning) "AUTONOMOUS LOOP ACTIVE" else if (autoHeal.isSuccess) "BUILD COMPLETED (VERIFIED)" else "STANDBY",
+                            text = statusTitle,
                             color = Color.White,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
@@ -120,188 +165,233 @@ fun LiveTabContent(
                         )
                     }
 
-                    // Try X/10 Badge
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .background(neon.primary.copy(alpha = 0.25f))
-                            .border(1.dp, neon.primary, RoundedCornerShape(8.dp))
-                            .padding(horizontal = 9.dp, vertical = 3.dp)
+                            .background(statusColor.copy(alpha = 0.14f))
+                            .border(1.dp, statusColor.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Text(
-                            text = "Try ${autoHeal.currentAttempt.coerceAtLeast(1)}/${autoHeal.maxAttempts}",
-                            color = Color.White,
+                            text = "Attempt ${autoHeal.currentAttempt}/${autoHeal.maxAttempts}",
+                            color = statusColor,
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.Black,
+                            fontWeight = FontWeight.SemiBold,
                             fontFamily = FontFamily.Monospace
                         )
                     }
                 }
 
-                // Shimmering Progress Bar
-                ShimmeringNeonProgressBar(progress = autoHeal.progressRatio)
-
-                // Active Model Indicator & Current Stage
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF080B14))
+                        .border(1.dp, neon.cardBorder, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
                         Icon(
                             imageVector = Icons.Default.Memory,
                             contentDescription = null,
                             tint = neon.secondary,
                             modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Model: ${autoHeal.activeModel}",
-                            color = neon.secondary,
-                            fontSize = 11.5.sp,
+                            text = autoHeal.activeModel,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
                             fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
 
-                    if (state.isPipelineRunning) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(Color(0xFF2E101D))
-                                .border(1.dp, Color(0xFFEF4444), RoundedCornerShape(6.dp))
-                                .neonSpringClick { stateHolder.cancelActiveBuild() }
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Default.Cancel,
-                                    contentDescription = null,
-                                    tint = Color(0xFFEF4444),
-                                    modifier = Modifier.size(12.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "Stop",
-                                    color = Color(0xFFEF4444),
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
+                                .size(8.dp)
+                                .alpha(if (autoHeal.isHealingActive || state.isPipelineRunning) blinkAlpha else 0.7f)
+                                .clip(CircleShape)
+                                .background(statusColor)
+                        )
+                        Text(
+                            text = state.selectedTarget.title,
+                            color = neon.textSecondary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
                     }
                 }
 
-                Text(
-                    text = autoHeal.currentStepDescription,
-                    color = neon.textSecondary,
-                    fontSize = 11.sp,
-                    maxLines = 2
+                ShimmeringNeonProgressBar(
+                    progress = autoHeal.progressRatio.coerceIn(0f, 1f),
+                    modifier = Modifier.fillMaxWidth(),
+                    height = 8.dp
                 )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = autoHeal.currentStepDescription,
+                        color = neon.textSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "${(autoHeal.progressRatio.coerceIn(0f, 1f) * 100).toInt()}%",
+                        color = neon.primary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
             }
         }
 
-        // Live Terminal Logs Bar
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clip(RoundedCornerShape(14.dp))
+                .background(neon.terminalBg)
+                .border(1.dp, neon.cardBorder, RoundedCornerShape(14.dp))
         ) {
-            Text(
-                text = "TERMINAL STREAM",
-                color = neon.secondary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.sp
-            )
-
-            Box(
+            Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color(0xFF141926))
-                    .neonSpringClick { stateHolder.clearLogs() }
-                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                    .fillMaxWidth()
+                    .background(Color(0xFF0B101B))
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "LIVE TELEMETRY CONSOLE (${visibleLogs.size})",
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF151C2F))
+                        .border(1.dp, neon.primary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                        .neonSpringClick(enabled = visibleLogs.isNotEmpty()) {
+                            clearedOffset = state.logs.size
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     Icon(
                         imageVector = Icons.Default.DeleteSweep,
-                        contentDescription = null,
-                        tint = neon.textSecondary,
+                        contentDescription = "Clear console",
+                        tint = neon.primary,
                         modifier = Modifier.size(14.dp)
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "Clear Logs",
-                        color = neon.textSecondary,
-                        fontSize = 10.sp
+                        text = "Clear",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium
                     )
                 }
             }
-        }
 
-        // Terminal window with auto-scrolling entries and fade-in
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color(0xFF04060A))
-                .border(1.dp, Color(0x2BFFFFFF), RoundedCornerShape(12.dp))
-                .padding(10.dp)
-        ) {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                items(state.logs) { log ->
-                    AnimatedVisibility(
-                        visible = true,
-                        enter = fadeIn(tween(250))
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            Text(
-                                text = log.timestamp,
-                                color = Color(0xFF475569),
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier.width(72.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "[${log.tag}]",
-                                color = when (log.level) {
-                                    LogLevel.SUCCESS -> Color(0xFF10B981)
-                                    LogLevel.ERROR -> Color(0xFFEF4444)
-                                    LogLevel.WARN -> Color(0xFFF59E0B)
-                                    LogLevel.BUILD -> neon.primary
-                                    LogLevel.INFO -> neon.secondary
-                                },
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier.width(86.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = log.message,
-                                color = when (log.level) {
-                                    LogLevel.SUCCESS -> Color(0xFFE2E8F0)
-                                    LogLevel.ERROR -> Color(0xFFFCA5A5)
-                                    LogLevel.WARN -> Color(0xFFFDE68A)
-                                    else -> Color(0xFFCBD5E1)
-                                },
-                                fontSize = 10.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
+            if (visibleLogs.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Console cleared. Awaiting next autonomous build event...",
+                        color = neon.textSecondary,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(visibleLogs) { entry ->
+                        ConsoleLogItem(entry = entry)
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ConsoleLogItem(entry: ConsoleLogEntry) {
+    val neon = MinxNeonTheme.colors
+    val levelColor = when (entry.level) {
+        LogLevel.SUCCESS -> Color(0xFF10B981)
+        LogLevel.WARN -> Color(0xFFF59E0B)
+        LogLevel.ERROR -> Color(0xFFEF4444)
+        LogLevel.BUILD -> neon.primary
+        LogLevel.INFO -> neon.secondary
+    }
+
+    AnimatedVisibility(
+        visible = true,
+        enter = fadeIn(tween(180))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(6.dp))
+                .background(Color(0xFF0A0F1A))
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = entry.timestamp,
+                color = neon.textSecondary,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                text = "[${entry.tag}]",
+                color = levelColor,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                text = entry.message,
+                color = Color(0xFFE2E8F0),
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.weight(1f)
+            )
         }
     }
 }
