@@ -156,10 +156,10 @@ class StudioStorage(context: Context) {
             themePresetId = preset.id,
             accentHex = preset.accentHex,
             liquidButtonHex = preset.liquidButtonHex,
-            secondaryHex = preset.secondaryHex,
-            bgTopHex = preset.bgTopHex,
-            bgBottomHex = preset.bgBottomHex,
-            glowIntensity = preset.glowIntensity
+            secondaryHex = "#A855F7",
+            bgTopHex = "#050918",
+            bgBottomHex = "#0D0720",
+            glowIntensity = 0.80f
         )
         saveSettings(updated)
         return updated
