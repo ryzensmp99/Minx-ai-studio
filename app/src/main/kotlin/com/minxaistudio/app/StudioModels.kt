@@ -299,7 +299,8 @@ data class StudioSettingsState(
     val secondaryHex: String = "#A855F7",
     val bgTopHex: String = "#050918",
     val bgBottomHex: String = "#0D0720",
-    val glowIntensity: Float = 0.80f
+    val glowIntensity: Float = 0.80f,
+    val requestTimeoutMinutes: Int = 20
 ) {
     val accentColor: Color get() = parseHexColor(accentHex, Color(0xFF00E5FF))
     val liquidButtonColor: Color get() = parseHexColor(liquidButtonHex, Color(0xFF6366F1))
