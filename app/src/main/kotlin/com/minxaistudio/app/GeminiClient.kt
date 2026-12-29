@@ -46,7 +46,7 @@ object GeminiClient {
 
     private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
     private const val CONNECT_TIMEOUT_MS = 15_000
-    private const val READ_TIMEOUT_MS = 50_000
+    private const val DEFAULT_READ_TIMEOUT_MS = 20 * 60_000
 
     private data class AttemptResult(
         val ok: Boolean,
@@ -75,22 +75,30 @@ object GeminiClient {
             extraModels = settings.extraModels
         )
 
+        val timeoutMinutes = settings.requestTimeoutMinutes.coerceIn(1, 120)
+        val timeoutMs = timeoutMinutes * 60_000
+
         val fullPrompt = buildGenerationPrompt(config)
         val attempted = mutableListOf<String>()
         val errors = mutableListOf<String>()
 
         onLog(
             LogLevel.INFO,
-            "Build queue ready | Mode: ${config.mode.title} | Smart Fallback: ${if (settings.smartFallbackEnabled) "ON" else "OFF"}"
+            "Build queue ready | Mode: ${config.mode.title} | Smart Fallback: ${if (settings.smartFallbackEnabled) "ON" else "OFF"} | Timeout: ${timeoutMinutes}m/model"
         )
         onLog(LogLevel.INFO, "Priority chain (${chain.size}): ${chain.joinToString(" -> ")}")
 
         for ((index, model) in chain.withIndex()) {
             attempted.add(model)
             onModelChanged(model)
-            onLog(LogLevel.MODEL, "Attempt ${index + 1}/${chain.size}: Calling $model...")
+            onLog(LogLevel.MODEL, "Attempt ${index + 1}/${chain.size}: Calling $model (timeout ${timeoutMinutes}m)...")
 
-            val attempt = callGenerateContent(apiKey = apiKey, model = model, prompt = fullPrompt)
+            val attempt = callGenerateContent(
+                apiKey = apiKey,
+                model = model,
+                prompt = fullPrompt,
+                readTimeoutMs = timeoutMs
+            )
             if (attempt.ok && !attempt.text.isNullOrBlank()) {
                 onLog(LogLevel.SUCCESS, "$model responded successfully (${attempt.text.length} chars)")
                 val parsed = parseProjectOutput(rawText = attempt.text, config = config, modelUsed = model)
@@ -120,7 +128,7 @@ object GeminiClient {
 
             if (index < chain.lastIndex && settings.smartFallbackEnabled) {
                 val nextModel = chain[index + 1]
-                onLog(LogLevel.FALLBACK, "$model failed ($reason). Auto-switching to $nextModel...")
+                onLog(LogLevel.FALLBACK, "$model failed ($reason). Auto-switching to $nextModel (${timeoutMinutes}m timeout)...")
             } else {
                 onLog(LogLevel.ERROR, "$model failed ($reason). No more fallback models.")
             }
@@ -458,7 +466,8 @@ object GeminiClient {
     private fun callGenerateContent(
         apiKey: String,
         model: String,
-        prompt: String
+        prompt: String,
+        readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS
     ): AttemptResult {
         var conn: HttpURLConnection? = null
         return try {
@@ -486,7 +495,7 @@ object GeminiClient {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
+                readTimeout = readTimeoutMs
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
             }
@@ -517,7 +526,7 @@ object GeminiClient {
         } catch (_: SocketTimeoutException) {
             AttemptResult(
                 ok = false,
-                errorMessage = "Request timed out after ${READ_TIMEOUT_MS / 1000}s",
+                errorMessage = "Request timed out after ${readTimeoutMs / 60_000} min",
                 retryable = true
             )
         } catch (t: Throwable) {
