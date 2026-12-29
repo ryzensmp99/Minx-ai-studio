@@ -65,6 +65,8 @@ object GeminiClient {
     private data class KeyModelSlot(
         val keyLabel: String,
         val apiKey: String,
+        val provider: ApiProvider,
+        val baseUrl: String,
         val model: String
     )
 
@@ -79,7 +81,7 @@ object GeminiClient {
         if (activeKeys.isEmpty()) {
             return@withContext GenerationOutcome(
                 success = false,
-                errorMessage = "No Gemini API key configured. Add a key in Settings first."
+                errorMessage = "No API key configured. Add a key in Settings first."
             )
         }
 
@@ -120,7 +122,7 @@ object GeminiClient {
                 attemptNumber = idx + 1,
                 model = slot.model,
                 status = AttemptStatus.PENDING,
-                detail = slot.keyLabel
+                detail = "${slot.keyLabel} (${slot.provider.label})"
             )
         }.toMutableList()
         onAttemptsUpdated(tracker.toList())
@@ -293,15 +295,19 @@ object GeminiClient {
     ): List<KeyModelSlot> {
         val validModels = GeminiModels.filterFallbackModels(models)
         if (validModels.isEmpty() || keys.isEmpty()) return emptyList()
-        val limit = maxAttempts.coerceIn(1, 50)
+        val limit = maxAttempts.coerceIn(1, 100)
         val out = mutableListOf<KeyModelSlot>()
         for (attemptIdx in 0 until limit) {
             val keyEntry = keys[attemptIdx % keys.size]
             val model = validModels[attemptIdx % validModels.size]
+            val provider = ApiProvider.fromId(keyEntry.provider.id)
+            val baseUrl = keyEntry.baseUrl.trim().trimEnd('/').ifBlank { provider.defaultBaseUrl }
             out.add(
                 KeyModelSlot(
                     keyLabel = keyEntry.label.ifBlank { "Key ${(attemptIdx % keys.size) + 1}" },
                     apiKey = keyEntry.key.trim(),
+                    provider = provider,
+                    baseUrl = baseUrl,
                     model = GeminiModels.normalizeId(model)
                 )
             )
@@ -336,11 +342,10 @@ object GeminiClient {
                 )
                 onAttemptsUpdated(tracker.toList())
             }
-            onLog(LogLevel.MODEL, "Attempt ${index + 1}/${count}: Calling ${slot.model} (${slot.keyLabel}, ${readTimeoutMs / 60_000}m)...")
+            onLog(LogLevel.MODEL, "Attempt ${index + 1}/${count}: Calling ${slot.model} via ${slot.provider.label} (${slot.keyLabel}, ${readTimeoutMs / 60_000}m)...")
 
             val attempt = callGenerateContent(
-                apiKey = slot.apiKey,
-                model = slot.model,
+                slot = slot,
                 prompt = prompt,
                 readTimeoutMs = readTimeoutMs
             )
@@ -368,7 +373,7 @@ object GeminiClient {
 
             if (index + 1 < count && smartFallbackEnabled) {
                 val nextSlot = slots[index + 1]
-                onLog(LogLevel.FALLBACK, "Attempt ${index + 1} failed ($reason) -> Auto-fallback to Attempt ${index + 2}: ${nextSlot.model} (${nextSlot.keyLabel})")
+                onLog(LogLevel.FALLBACK, "Attempt ${index + 1} failed ($reason) -> Auto-fallback to Attempt ${index + 2}: ${nextSlot.model} (${nextSlot.provider.label} / ${nextSlot.keyLabel})")
             } else {
                 onLog(LogLevel.ERROR, "Attempt ${index + 1} failed ($reason).")
             }
@@ -394,7 +399,7 @@ object GeminiClient {
         val errList = mutableListOf<String>()
 
         for (entry in active) {
-            val res = discoverModels(entry.key)
+            val res = discoverModelsForEntry(entry)
             if (res.success) {
                 successCount++
                 res.models.forEach { m ->
@@ -404,7 +409,7 @@ object GeminiClient {
                         merged[key] = norm
                     }
                 }
-                onLog(LogLevel.INFO, "Synced ${res.models.size} models from '${entry.label.ifBlank { "Key" }}'")
+                onLog(LogLevel.INFO, "Synced ${res.models.size} models from '${entry.label.ifBlank { "Key" }}' (${entry.provider.label})")
             } else {
                 errList.add("${entry.label}: ${res.message}")
                 onLog(LogLevel.WARN, "Sync failed for '${entry.label}': ${res.message}")
@@ -427,36 +432,22 @@ object GeminiClient {
         )
     }
 
-    suspend fun checkApiKey(apiKey: String): ApiCheckResult = withContext(Dispatchers.IO) {
-        val cleanKey = apiKey.trim()
-        if (cleanKey.isEmpty()) return@withContext ApiCheckResult(false, "API key is empty")
-        try {
-            val encodedKey = URLEncoder.encode(cleanKey, "UTF-8")
-            val conn = (URL("$BASE_URL/models?key=$encodedKey").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = 20_000
-            }
-            val code = conn.responseCode
-            val body = readStream(if (code in 200..299) conn.inputStream else conn.errorStream)
-            conn.disconnect()
-            if (code in 200..299) {
-                val modelsArr = JSONObject(body).optJSONArray("models") ?: JSONArray()
-                ApiCheckResult(true, "Gemini API key valid", "${modelsArr.length()} model(s) available")
-            } else {
-                ApiCheckResult(false, "HTTP $code: ${extractApiError(body)}")
-            }
-        } catch (t: Throwable) {
-            ApiCheckResult(false, t.message ?: "Network error")
+    private fun discoverModelsForEntry(entry: ApiKeyEntry): ModelDiscoveryResult {
+        val provider = ApiProvider.fromId(entry.provider.id)
+        val baseUrl = entry.baseUrl.trim().trimEnd('/').ifBlank { provider.defaultBaseUrl }
+        return if (provider == ApiProvider.GEMINI) {
+            discoverGeminiModels(entry.key, baseUrl)
+        } else {
+            discoverOpenAiCompatibleModels(entry.key, baseUrl, provider)
         }
     }
 
-    suspend fun discoverModels(apiKey: String): ModelDiscoveryResult = withContext(Dispatchers.IO) {
+    private fun discoverGeminiModels(apiKey: String, baseUrl: String): ModelDiscoveryResult {
         val cleanKey = apiKey.trim()
-        if (cleanKey.isEmpty()) return@withContext ModelDiscoveryResult(false, message = "Add a Gemini API key first.")
-        try {
+        if (cleanKey.isEmpty()) return ModelDiscoveryResult(false, message = "Add a Gemini API key first.")
+        return try {
             val encodedKey = URLEncoder.encode(cleanKey, "UTF-8")
-            val conn = (URL("$BASE_URL/models?key=$encodedKey").openConnection() as HttpURLConnection).apply {
+            val conn = (URL("$baseUrl/models?key=$encodedKey").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = 25_000
@@ -465,7 +456,7 @@ object GeminiClient {
             val body = readStream(if (code in 200..299) conn.inputStream else conn.errorStream)
             conn.disconnect()
             if (code !in 200..299) {
-                return@withContext ModelDiscoveryResult(false, message = "HTTP $code: ${extractApiError(body)}")
+                return ModelDiscoveryResult(false, message = "HTTP $code: ${extractApiError(body)}")
             }
 
             val discovered = mutableListOf<String>()
@@ -493,6 +484,74 @@ object GeminiClient {
             ModelDiscoveryResult(false, message = t.message ?: "Model discovery failed")
         }
     }
+
+    private fun discoverOpenAiCompatibleModels(
+        apiKey: String,
+        baseUrl: String,
+        provider: ApiProvider
+    ): ModelDiscoveryResult {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) return ModelDiscoveryResult(false, message = "Add an API key first.")
+        return try {
+            val conn = (URL("$baseUrl/models").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 25_000
+                setRequestProperty("Authorization", "Bearer $cleanKey")
+                if (provider == ApiProvider.OPENROUTER) {
+                    setRequestProperty("HTTP-Referer", "https://github.com/minxaistudio")
+                    setRequestProperty("X-Title", "Minx AI Studio")
+                }
+            }
+            val code = conn.responseCode
+            val body = readStream(if (code in 200..299) conn.inputStream else conn.errorStream)
+            conn.disconnect()
+            if (code !in 200..299) {
+                return ModelDiscoveryResult(false, message = "HTTP $code: ${extractApiError(body)}")
+            }
+
+            val discovered = mutableListOf<String>()
+            val root = JSONObject(body)
+            val arr = root.optJSONArray("data") ?: root.optJSONArray("models") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = GeminiModels.normalizeId(obj.optString("id", obj.optString("name", "")))
+                if (id.isNotBlank() && !GeminiModels.isArgonExcluded(id) && discovered.none { it.equals(id, ignoreCase = true) }) {
+                    discovered.add(id)
+                }
+            }
+            ModelDiscoveryResult(success = true, models = discovered, message = "Discovered ${discovered.size} model(s).")
+        } catch (t: Throwable) {
+            ModelDiscoveryResult(false, message = t.message ?: "Model discovery failed")
+        }
+    }
+
+    suspend fun checkApiKey(apiKey: String): ApiCheckResult = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) return@withContext ApiCheckResult(false, "API key is empty")
+        try {
+            val encodedKey = URLEncoder.encode(cleanKey, "UTF-8")
+            val conn = (URL("$BASE_URL/models?key=$encodedKey").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 20_000
+            }
+            val code = conn.responseCode
+            val body = readStream(if (code in 200..299) conn.inputStream else conn.errorStream)
+            conn.disconnect()
+            if (code in 200..299) {
+                val modelsArr = JSONObject(body).optJSONArray("models") ?: JSONArray()
+                ApiCheckResult(true, "Gemini API key valid", "${modelsArr.length()} model(s) available")
+            } else {
+                ApiCheckResult(false, "HTTP $code: ${extractApiError(body)}")
+            }
+        } catch (t: Throwable) {
+            ApiCheckResult(false, t.message ?: "Network error")
+        }
+    }
+
+    suspend fun discoverModels(apiKey: String): ModelDiscoveryResult =
+        discoverGeminiModels(apiKey = apiKey, baseUrl = BASE_URL)
 
     suspend fun pushProjectToGitHub(
         project: SavedProject,
@@ -795,10 +854,21 @@ object GeminiClient {
     }
 
     private fun callGenerateContent(
-        apiKey: String,
-        model: String,
+        slot: KeyModelSlot,
         prompt: String,
         readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS
+    ): AttemptResult {
+        return if (slot.provider == ApiProvider.GEMINI) {
+            callGeminiGenerate(slot, prompt, readTimeoutMs)
+        } else {
+            callOpenAiCompatibleGenerate(slot, prompt, readTimeoutMs)
+        }
+    }
+
+    private fun callGeminiGenerate(
+        slot: KeyModelSlot,
+        prompt: String,
+        readTimeoutMs: Int
     ): AttemptResult {
         val tokenBudgets = listOf(16384, 8192)
         var lastAttempt = AttemptResult(ok = false, errorMessage = "Unknown error", retryable = true)
@@ -806,9 +876,9 @@ object GeminiClient {
         for (budget in tokenBudgets) {
             var conn: HttpURLConnection? = null
             try {
-                val encodedModel = URLEncoder.encode(GeminiModels.normalizeId(model), "UTF-8")
-                val encodedKey = URLEncoder.encode(apiKey.trim(), "UTF-8")
-                val endpoint = "$BASE_URL/models/$encodedModel:generateContent?key=$encodedKey"
+                val encodedModel = URLEncoder.encode(GeminiModels.normalizeId(slot.model), "UTF-8")
+                val encodedKey = URLEncoder.encode(slot.apiKey.trim(), "UTF-8")
+                val endpoint = "${slot.baseUrl}/models/$encodedModel:generateContent?key=$encodedKey"
 
                 val payload = JSONObject().apply {
                     put(
@@ -864,6 +934,62 @@ object GeminiClient {
             }
         }
         return lastAttempt
+    }
+
+    private fun callOpenAiCompatibleGenerate(
+        slot: KeyModelSlot,
+        prompt: String,
+        readTimeoutMs: Int
+    ): AttemptResult {
+        var conn: HttpURLConnection? = null
+        return try {
+            val endpoint = "${slot.baseUrl}/chat/completions"
+            val payload = JSONObject().apply {
+                put("model", GeminiModels.normalizeId(slot.model))
+                put("temperature", 0.65)
+                put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
+            }
+
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = readTimeoutMs
+                setRequestProperty("Authorization", "Bearer ${slot.apiKey.trim()}")
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                if (slot.provider == ApiProvider.OPENROUTER) {
+                    setRequestProperty("HTTP-Referer", "https://github.com/minxaistudio")
+                    setRequestProperty("X-Title", "Minx AI Studio")
+                }
+                outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            }
+
+            val code = conn.responseCode
+            val body = readStream(if (code in 200..299) conn.inputStream else conn.errorStream)
+            if (code in 200..299) {
+                val root = JSONObject(body)
+                val choices = root.optJSONArray("choices") ?: JSONArray()
+                val text = choices.optJSONObject(0)?.optJSONObject("message")?.optString("content", "").orEmpty()
+                if (text.isBlank()) {
+                    AttemptResult(ok = false, errorMessage = "Empty completion returned", retryable = true)
+                } else {
+                    AttemptResult(ok = true, text = text, retryable = false)
+                }
+            } else {
+                val errMsg = extractApiError(body)
+                AttemptResult(
+                    ok = false,
+                    errorMessage = "HTTP $code: $errMsg",
+                    retryable = isRetryableError(code, errMsg)
+                )
+            }
+        } catch (_: SocketTimeoutException) {
+            AttemptResult(ok = false, errorMessage = "Timed out after ${readTimeoutMs / 60_000} min", retryable = true)
+        } catch (t: Throwable) {
+            AttemptResult(ok = false, errorMessage = t.message ?: t.javaClass.simpleName, retryable = true)
+        } finally {
+            conn?.disconnect()
+        }
     }
 
     private fun isRetryableError(httpCode: Int, message: String): Boolean {
