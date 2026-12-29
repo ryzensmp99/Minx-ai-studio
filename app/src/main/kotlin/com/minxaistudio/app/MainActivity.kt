@@ -57,33 +57,25 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhoneAndroid
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RocketLaunch
-import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -119,6 +111,57 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+private data class LocalThemePreset(
+    val id: String,
+    val label: String,
+    val accentHex: String,
+    val liquidButtonHex: String,
+    val secondaryHex: String,
+    val bgTopHex: String,
+    val bgBottomHex: String,
+    val glowIntensity: Float
+)
+
+private object LocalThemeCatalog {
+    val PRESETS = listOf(
+        LocalThemePreset("cyber_void", "Cyber Void", "#00E5FF", "#6366F1", "#A855F7", "#050918", "#0D0720", 0.80f),
+        LocalThemePreset("nebula_violet", "Nebula Violet", "#EC4899", "#C084FC", "#A855F7", "#0F0820", "#07040F", 0.85f),
+        LocalThemePreset("matrix_emerald", "Matrix Emerald", "#10B981", "#06B6D4", "#34D399", "#041612", "#020B09", 0.80f),
+        LocalThemePreset("solar_amber", "Solar Amber", "#F59E0B", "#EF4444", "#FB923C", "#180E04", "#0C0602", 0.80f),
+        LocalThemePreset("arctic_cobalt", "Arctic Cobalt", "#38BDF8", "#3B82F6", "#818CF8", "#061020", "#030712", 0.78f)
+    )
+
+    val ACCENT_SWATCHES = listOf(
+        "Cyan" to "#00E5FF",
+        "Violet" to "#A855F7",
+        "Emerald" to "#10B981",
+        "Rose" to "#F43F5E",
+        "Amber" to "#F59E0B",
+        "Cobalt" to "#3B82F6",
+        "Lime" to "#84CC16",
+        "Magenta" to "#EC4899"
+    )
+
+    val BUTTON_SWATCHES = listOf(
+        "Indigo" to "#6366F1",
+        "Aqua" to "#06B6D4",
+        "Purple" to "#C084FC",
+        "Pink" to "#EC4899",
+        "Teal" to "#14B8A6",
+        "Orange" to "#F97316",
+        "Sky" to "#38BDF8",
+        "Mint" to "#34D399"
+    )
+
+    fun parseColorSafe(hex: String, fallback: Color = Color(0xFF00E5FF)): Color {
+        return try {
+            Color(AndroidColor.parseColor(hex))
+        } catch (_: Throwable) {
+            fallback
+        }
+    }
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -484,15 +527,6 @@ private fun MinxStudioRoot(storage: StudioStorage) {
                                     project = proj,
                                     onLog = { lvl, msg -> scope.launch { appendLog(lvl, msg) } }
                                 )
-                                if (res.success) {
-                                    val idx = projects.indexOfFirst { it.id == proj.id }
-                                    if (idx >= 0) {
-                                        val updated = proj.copy(githubUrl = res.repoUrl)
-                                        projects[idx] = updated
-                                        selectedProjectForView = updated
-                                        storage.saveProjects(projects.toList())
-                                    }
-                                }
                                 safeToast(context, res.message)
                             } catch (t: Throwable) {
                                 appendLog(LogLevel.ERROR, "GitHub push failed: ${t.message}")
@@ -1199,8 +1233,7 @@ private fun ProjectsTab(
             val q = query.trim()
             val matchesQuery = q.isEmpty() ||
                 p.name.contains(q, ignoreCase = true) ||
-                p.summary.contains(q, ignoreCase = true) ||
-                p.description.contains(q, ignoreCase = true)
+                p.summary.contains(q, ignoreCase = true)
             matchesMode && matchesQuery
         }
     }
@@ -1692,10 +1725,10 @@ private fun SettingsTab(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                ThemeCatalog.PRESETS.forEach { preset ->
+                LocalThemeCatalog.PRESETS.forEach { preset ->
                     val selected = settings.themePresetId == preset.id
-                    val presetAccent = ThemeCatalog.parseColorSafe(preset.accentHex)
-                    val presetBtn = ThemeCatalog.parseColorSafe(preset.liquidButtonHex)
+                    val presetAccent = LocalThemeCatalog.parseColorSafe(preset.accentHex)
+                    val presetBtn = LocalThemeCatalog.parseColorSafe(preset.liquidButtonHex)
                     val pShape = RoundedCornerShape(14.dp)
                     Row(
                         modifier = Modifier
@@ -1744,8 +1777,8 @@ private fun SettingsTab(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                ThemeCatalog.ACCENT_SWATCHES.forEach { (label, hex) ->
-                    val color = ThemeCatalog.parseColorSafe(hex)
+                LocalThemeCatalog.ACCENT_SWATCHES.forEach { (_, hex) ->
+                    val color = LocalThemeCatalog.parseColorSafe(hex)
                     val selected = settings.accentHex.equals(hex, ignoreCase = true)
                     Box(
                         modifier = Modifier
@@ -1769,8 +1802,8 @@ private fun SettingsTab(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                ThemeCatalog.BUTTON_SWATCHES.forEach { (_, hex) ->
-                    val color = ThemeCatalog.parseColorSafe(hex)
+                LocalThemeCatalog.BUTTON_SWATCHES.forEach { (_, hex) ->
+                    val color = LocalThemeCatalog.parseColorSafe(hex)
                     val selected = settings.liquidButtonHex.equals(hex, ignoreCase = true)
                     Box(
                         modifier = Modifier
@@ -1863,7 +1896,7 @@ private fun LiquidBottomNavBar(
                 NavTab.BUILD -> Icons.Default.Build
                 NavTab.PROJECTS -> Icons.Default.Folder
                 NavTab.LIVE -> Icons.Default.Terminal
-                NavTab.SettingsLabelFix -> Icons.Default.Settings
+                NavTab.SETTINGS -> Icons.Default.Settings
             }
             val tint by animateColorAsState(
                 targetValue = if (selected) settings.accentColor else GlassTextSecondary,
@@ -2034,20 +2067,6 @@ private fun ProjectViewerDialog(
                     settings = settings,
                     onClick = onPushGitHub
                 )
-                if (project.githubUrl.isNotBlank()) {
-                    GlassPillChip(
-                        label = "Open Repo",
-                        selected = false,
-                        settings = settings,
-                        onClick = {
-                            try {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(project.githubUrl)))
-                            } catch (_: Throwable) {
-                                safeToast(context, "Cannot open browser")
-                            }
-                        }
-                    )
-                }
             }
         }
     }
