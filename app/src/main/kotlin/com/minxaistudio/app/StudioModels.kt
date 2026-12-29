@@ -13,6 +13,26 @@ object GeminiModels {
         return if (clean.isBlank()) "No Model" else clean
     }
 
+    /**
+     * Retains Carbon models while excluding Argon from quota/fallback chains.
+     */
+    fun isArgonExcluded(modelId: String): Boolean {
+        val lower = normalizeId(modelId).lowercase()
+        return lower.contains("argon")
+    }
+
+    fun isCarbonModel(modelId: String): Boolean {
+        val lower = normalizeId(modelId).lowercase()
+        return lower.contains("carbon")
+    }
+
+    fun filterFallbackModels(models: List<String>): List<String> {
+        return models
+            .map { normalizeId(it) }
+            .filter { it.isNotBlank() && !isArgonExcluded(it) }
+            .distinctBy { it.lowercase() }
+    }
+
     fun buildOrderedList(
         discoveredModels: List<String>,
         customOrder: List<String> = emptyList(),
@@ -23,7 +43,7 @@ object GeminiModels {
 
         discoveredModels
             .map { normalizeId(it) }
-            .filter { it.isNotBlank() }
+            .filter { it.isNotBlank() && !isArgonExcluded(it) }
             .forEach { m ->
                 val key = m.lowercase()
                 if (key !in deletedSet && !available.containsKey(key)) {
@@ -35,7 +55,7 @@ object GeminiModels {
 
         customOrder
             .map { normalizeId(it) }
-            .filter { it.isNotBlank() }
+            .filter { it.isNotBlank() && !isArgonExcluded(it) }
             .forEach { m ->
                 val key = m.lowercase()
                 if (key !in deletedSet && available.containsKey(key)) {
@@ -63,10 +83,8 @@ object GeminiModels {
         val deletedSet = deletedModels.map { normalizeId(it).lowercase() }.toSet()
         val cleanSelected = normalizeId(selectedModel)
 
-        val validOrdered = orderedModels
-            .map { normalizeId(it) }
-            .filter { it.isNotBlank() && it.lowercase() !in deletedSet }
-            .distinctBy { it.lowercase() }
+        val validOrdered = filterFallbackModels(orderedModels)
+            .filter { it.lowercase() !in deletedSet }
 
         if (validOrdered.isEmpty()) return emptyList()
 
