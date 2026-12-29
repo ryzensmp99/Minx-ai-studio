@@ -902,7 +902,12 @@ private fun BuildTab(
                     )
                 }
                 if (config.editingProjectId != null) {
-                    GlassPillChip("New", false, settings, onClearEditing)
+                    GlassPillChip(
+                        label = "New",
+                        selected = false,
+                        settings = settings,
+                        onClick = onClearEditing
+                    )
                 }
             }
         }
@@ -919,9 +924,26 @@ private fun BuildTab(
                 }
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (models.isEmpty()) GlassPillChip("Settings", true, settings, onOpenSettings)
-                    GlassPillChip("Projects", false, settings, onOpenProjects)
-                    GlassPillChip("Live", false, settings, onOpenLive)
+                    if (models.isEmpty()) {
+                        GlassPillChip(
+                            label = "Settings",
+                            selected = true,
+                            settings = settings,
+                            onClick = onOpenSettings
+                        )
+                    }
+                    GlassPillChip(
+                        label = "Projects",
+                        selected = false,
+                        settings = settings,
+                        onClick = onOpenProjects
+                    )
+                    GlassPillChip(
+                        label = "Live",
+                        selected = false,
+                        settings = settings,
+                        onClick = onOpenLive
+                    )
                 }
             }
         }
@@ -1515,9 +1537,24 @@ private fun SettingsTab(
             GlassSectionHeader("Theme & Maintenance", "Presets, glow & storage", settings)
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                GlassPillChip("Replay Splash", false, settings, onReplaySplash)
-                GlassPillChip("Reset Theme", false, settings, onResetTheme)
-                GlassPillChip("Clear Projects", false, settings, onClearProjects)
+                GlassPillChip(
+                    label = "Replay Splash",
+                    selected = false,
+                    settings = settings,
+                    onClick = onReplaySplash
+                )
+                GlassPillChip(
+                    label = "Reset Theme",
+                    selected = false,
+                    settings = settings,
+                    onClick = onResetTheme
+                )
+                GlassPillChip(
+                    label = "Clear Projects",
+                    selected = false,
+                    settings = settings,
+                    onClick = onClearProjects
+                )
             }
         }
     }
@@ -1597,7 +1634,12 @@ private fun ProjectViewerDialog(
             Spacer(Modifier.height(8.dp))
             Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 project.files.forEachIndexed { i, f ->
-                    GlassPillChip(f.path.substringAfterLast('/'), i == selectedIdx, settings) { selectedIdx = i }
+                    GlassPillChip(
+                        label = f.path.substringAfterLast('/'),
+                        selected = i == selectedIdx,
+                        settings = settings,
+                        onClick = { selectedIdx = i }
+                    )
                 }
             }
             Spacer(Modifier.height(8.dp))
@@ -1623,9 +1665,24 @@ private fun ProjectViewerDialog(
             }
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                GlassPillChip("Copy All", false, settings, onCopyAll)
-                GlassPillChip("ZIP", false, settings, onDownloadZip)
-                GlassPillChip(if (isPushing) "Pushing..." else "Push GitHub", true, settings, onPushGitHub)
+                GlassPillChip(
+                    label = "Copy All",
+                    selected = false,
+                    settings = settings,
+                    onClick = onCopyAll
+                )
+                GlassPillChip(
+                    label = "ZIP",
+                    selected = false,
+                    settings = settings,
+                    onClick = onDownloadZip
+                )
+                GlassPillChip(
+                    label = if (isPushing) "Pushing..." else "Push GitHub",
+                    selected = true,
+                    settings = settings,
+                    onClick = onPushGitHub
+                )
             }
         }
     }
