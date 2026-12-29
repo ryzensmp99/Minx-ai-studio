@@ -4,75 +4,89 @@ import androidx.compose.ui.graphics.Color
 import java.util.UUID
 
 object GeminiModels {
-    const val DEFAULT_MODEL = "gemini-4-helium"
+    const val DEFAULT_MODEL = ""
 
-    val PRIORITY_MODELS: List<String> = listOf(
-        "gemini-4-helium",
-        "gemini-3.8-flash",
-        "gemini-4-hydrogen",
-        "gemini-3.5-flash-lite",
-        "gemini-4-neon",
-        "gemini-3.1-pro-preview"
-    )
+    fun normalizeId(modelId: String): String = modelId.trim().removePrefix("models/")
 
-    fun displayLabel(modelId: String): String = when (modelId.trim().removePrefix("models/")) {
-        "gemini-4-helium" -> "#1 gemini-4-helium (Default)"
-        "gemini-3.8-flash" -> "#2 gemini-3.8-flash"
-        "gemini-4-hydrogen" -> "#3 gemini-4-hydrogen"
-        "gemini-3.5-flash-lite" -> "#4 gemini-3.5-flash-lite"
-        "gemini-4-neon" -> "#5 gemini-4-neon"
-        "gemini-3.1-pro-preview" -> "#6 gemini-3.1-pro-preview"
-        else -> modelId
+    fun displayLabel(modelId: String): String {
+        val clean = normalizeId(modelId)
+        return if (clean.isBlank()) "No Model" else clean
     }
 
-    fun priorityIndex(modelId: String): Int {
-        val normalized = modelId.trim().removePrefix("models/")
-        val idx = PRIORITY_MODELS.indexOfFirst { it.equals(normalized, ignoreCase = true) }
-        return if (idx >= 0) idx else Int.MAX_VALUE
-    }
+    fun buildOrderedList(
+        discoveredModels: List<String>,
+        customOrder: List<String> = emptyList(),
+        deletedModels: List<String> = emptyList()
+    ): List<String> {
+        val deletedSet = deletedModels.map { normalizeId(it).lowercase() }.toSet()
+        val available = LinkedHashMap<String, String>()
 
-    fun buildOrderedList(extraModels: List<String> = emptyList()): List<String> {
-        val merged = LinkedHashSet<String>()
-        PRIORITY_MODELS.forEach { merged.add(it) }
-        extraModels
-            .map { it.trim().removePrefix("models/") }
-            .filter { it.startsWith("gemini", ignoreCase = true) && it.isNotBlank() }
-            .forEach { candidate ->
-                if (merged.none { it.equals(candidate, ignoreCase = true) }) {
-                    merged.add(candidate)
+        discoveredModels
+            .map { normalizeId(it) }
+            .filter { it.isNotBlank() }
+            .forEach { m ->
+                val key = m.lowercase()
+                if (key !in deletedSet && !available.containsKey(key)) {
+                    available[key] = m
                 }
             }
-        return merged.toList()
+
+        val ordered = LinkedHashSet<String>()
+
+        customOrder
+            .map { normalizeId(it) }
+            .filter { it.isNotBlank() }
+            .forEach { m ->
+                val key = m.lowercase()
+                if (key !in deletedSet && available.containsKey(key)) {
+                    ordered.add(available.getValue(key))
+                }
+            }
+
+        available.values.forEach { m ->
+            if (ordered.none { it.equals(m, ignoreCase = true) }) {
+                ordered.add(m)
+            }
+        }
+
+        return ordered.toList()
     }
 
     fun buildFallbackChain(
         selectedModel: String,
         smartFallbackEnabled: Boolean,
-        extraModels: List<String> = emptyList()
+        orderedModels: List<String>,
+        deletedModels: List<String> = emptyList(),
+        maxAttempts: Int = 7
     ): List<String> {
-        val cleanSelected = selectedModel.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
-        if (!smartFallbackEnabled) return listOf(cleanSelected)
+        val limit = maxAttempts.coerceIn(1, 50)
+        val deletedSet = deletedModels.map { normalizeId(it).lowercase() }.toSet()
+        val cleanSelected = normalizeId(selectedModel)
 
-        val ordered = LinkedHashSet<String>()
-        val normalizedExtras = extraModels
-            .map { it.trim().removePrefix("models/") }
-            .filter { it.startsWith("gemini", ignoreCase = true) && it.isNotBlank() }
-        val isKnownSelection = PRIORITY_MODELS.any { it.equals(cleanSelected, ignoreCase = true) } ||
-            normalizedExtras.any { it.equals(cleanSelected, ignoreCase = true) }
+        val validOrdered = orderedModels
+            .map { normalizeId(it) }
+            .filter { it.isNotBlank() && it.lowercase() !in deletedSet }
+            .distinctBy { it.lowercase() }
 
-        if (isKnownSelection) {
-            val canonical = PRIORITY_MODELS.firstOrNull { it.equals(cleanSelected, ignoreCase = true) }
-                ?: cleanSelected
-            ordered.add(canonical)
+        if (validOrdered.isEmpty()) return emptyList()
+
+        if (!smartFallbackEnabled) {
+            val chosen = validOrdered.firstOrNull { it.equals(cleanSelected, ignoreCase = true) }
+                ?: validOrdered.first()
+            return listOf(chosen)
         }
 
-        PRIORITY_MODELS.forEach { ordered.add(it) }
-        normalizedExtras.forEach { candidate ->
-            if (ordered.none { it.equals(candidate, ignoreCase = true) }) {
-                ordered.add(candidate)
+        val chain = LinkedHashSet<String>()
+        val selectedMatch = validOrdered.firstOrNull { it.equals(cleanSelected, ignoreCase = true) }
+        if (selectedMatch != null) {
+            chain.add(selectedMatch)
+        }
+        validOrdered.forEach { model ->
+            if (chain.size < limit) {
+                chain.add(model)
             }
         }
-        return ordered.toList()
+        return chain.toList().take(limit)
     }
 }
 
@@ -156,6 +170,7 @@ data class BuildConfigState(
     val mode: BuildMode = BuildMode.PLUGIN,
     val projectName: String = "",
     val prompt: String = "",
+    val editingProjectId: String? = null,
     val pluginPlatform: String = "All-in-One",
     val pluginVersion: String = "All Versions (1.21.1+)",
     val pluginJava: String = "Java 21",
@@ -198,7 +213,8 @@ data class SavedProject(
     val createdAt: String,
     val prompt: String = "",
     val files: List<GeneratedFile> = emptyList(),
-    val repoUrl: String = ""
+    val repoUrl: String = "",
+    val lastBuildError: String = ""
 )
 
 enum class LogLevel(val label: String) {
@@ -217,6 +233,27 @@ data class LogEntry(
     val message: String
 )
 
+enum class AttemptStatus {
+    PENDING,
+    RUNNING,
+    SUCCESS,
+    FAILED
+}
+
+data class AttemptTrackerItem(
+    val attemptNumber: Int,
+    val model: String,
+    val status: AttemptStatus = AttemptStatus.PENDING,
+    val detail: String = ""
+)
+
+data class ApiKeyEntry(
+    val id: String = UUID.randomUUID().toString(),
+    val label: String = "",
+    val key: String = "",
+    val enabled: Boolean = true
+)
+
 data class ThemePreset(
     val id: String,
     val name: String,
@@ -229,70 +266,27 @@ data class ThemePreset(
 
 object StudioThemePresets {
     val PRESETS: List<ThemePreset> = listOf(
-        ThemePreset(
-            id = "cyber_void",
-            name = "Cyber Void",
-            accentHex = "#00E5FF",
-            liquidButtonHex = "#6366F1",
-            secondaryHex = "#A855F7",
-            bgTopHex = "#050918",
-            bgBottomHex = "#0D0720"
-        ),
-        ThemePreset(
-            id = "nebula_violet",
-            name = "Nebula Violet",
-            accentHex = "#C084FC",
-            liquidButtonHex = "#7C3AED",
-            secondaryHex = "#22D3EE",
-            bgTopHex = "#0A0618",
-            bgBottomHex = "#160B2B"
-        ),
-        ThemePreset(
-            id = "emerald_pulse",
-            name = "Emerald Pulse",
-            accentHex = "#10B981",
-            liquidButtonHex = "#059669",
-            secondaryHex = "#06B6D4",
-            bgTopHex = "#04120F",
-            bgBottomHex = "#071A1F"
-        ),
-        ThemePreset(
-            id = "solar_amber",
-            name = "Solar Amber",
-            accentHex = "#F59E0B",
-            liquidButtonHex = "#EA580C",
-            secondaryHex = "#EC4899",
-            bgTopHex = "#140A05",
-            bgBottomHex = "#1E091A"
-        ),
-        ThemePreset(
-            id = "aurora_rose",
-            name = "Aurora Rose",
-            accentHex = "#F43F5E",
-            liquidButtonHex = "#E11D48",
-            secondaryHex = "#A855F7",
-            bgTopHex = "#15060C",
-            bgBottomHex = "#160824"
-        ),
-        ThemePreset(
-            id = "electric_cobalt",
-            name = "Electric Cobalt",
-            accentHex = "#38BDF8",
-            liquidButtonHex = "#2563EB",
-            secondaryHex = "#818CF8",
-            bgTopHex = "#040A1A",
-            bgBottomHex = "#0C1230"
-        )
+        ThemePreset("cyber_void", "Cyber Void", "#00E5FF", "#6366F1", "#A855F7", "#050918", "#0D0720"),
+        ThemePreset("nebula_violet", "Nebula Violet", "#C084FC", "#7C3AED", "#22D3EE", "#0A0618", "#160B2B"),
+        ThemePreset("emerald_pulse", "Emerald Pulse", "#10B981", "#059669", "#06B6D4", "#04120F", "#071A1F"),
+        ThemePreset("solar_amber", "Solar Amber", "#F59E0B", "#EA580C", "#EC4899", "#140A05", "#1E091A"),
+        ThemePreset("aurora_rose", "Aurora Rose", "#F43F5E", "#E11D48", "#A855F7", "#15060C", "#160824"),
+        ThemePreset("electric_cobalt", "Electric Cobalt", "#38BDF8", "#2563EB", "#818CF8", "#040A1A", "#0C1230")
     )
 }
 
 data class StudioSettingsState(
     val geminiApiKey: String = "",
+    val apiKeys: List<ApiKeyEntry> = emptyList(),
     val githubPat: String = "",
+    val githubUsername: String = "",
     val githubOwnerHint: String = "",
-    val defaultModel: String = GeminiModels.DEFAULT_MODEL,
+    val defaultModel: String = "",
     val smartFallbackEnabled: Boolean = true,
-    val extraModels: List<String> = emptyList(),
+    val discoveredModels: List<String> = emptyList(),
+    val modelOrder: List<String> = emptyList(),
+    val deletedModels: List<String> = emptyList(),
+    val maxAttempts: Int = 7,
     val themePresetId: String = "cyber_void",
     val accentHex: String = "#00E5FF",
     val liquidButtonHex: String = "#6366F1",
@@ -302,6 +296,27 @@ data class StudioSettingsState(
     val glowIntensity: Float = 0.80f,
     val requestTimeoutMinutes: Int = 20
 ) {
+    val activeKeys: List<ApiKeyEntry>
+        get() {
+            val fromList = apiKeys.filter { it.enabled && it.key.isNotBlank() }
+            if (fromList.isNotEmpty()) return fromList
+            return if (geminiApiKey.isNotBlank()) {
+                listOf(ApiKeyEntry(id = "legacy", label = "Primary", key = geminiApiKey.trim(), enabled = true))
+            } else {
+                emptyList()
+            }
+        }
+
+    val effectiveModels: List<String>
+        get() {
+            if (activeKeys.isEmpty()) return emptyList()
+            return GeminiModels.buildOrderedList(
+                discoveredModels = discoveredModels,
+                customOrder = modelOrder,
+                deletedModels = deletedModels
+            )
+        }
+
     val accentColor: Color get() = parseHexColor(accentHex, Color(0xFF00E5FF))
     val liquidButtonColor: Color get() = parseHexColor(liquidButtonHex, Color(0xFF6366F1))
     val secondaryColor: Color get() = parseHexColor(secondaryHex, Color(0xFFA855F7))
