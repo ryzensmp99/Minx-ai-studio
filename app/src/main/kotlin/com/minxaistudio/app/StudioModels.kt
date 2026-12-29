@@ -169,8 +169,20 @@ data class BuildConfigState(
     val scriptType: String = "Custom Panel / Dashboard",
     val scriptEnv: String = "Ubuntu / Debian",
     val launcherEdition: String = "Standalone Launcher",
-    val launcherPlatform: String = "Cross-Platform (Desktop)"
-)
+    val launcherPlatform: String = "Cross-Platform (Desktop)",
+    val launcherVersion: String = "All Versions (1.21.1+)",
+    val launcherCustomBranding: Boolean = true,
+    val launcherModManager: Boolean = true,
+    val launcherAutoUpdater: Boolean = true
+) {
+    fun summaryLine(): String = when (mode) {
+        BuildMode.PLUGIN -> "$pluginPlatform • $pluginVersion • $pluginJava"
+        BuildMode.MOD -> "$modLoader • $modVersion • $modJava"
+        BuildMode.APP -> "$appTarget • $appStack"
+        BuildMode.SCRIPT -> "$scriptType • $scriptEnv"
+        BuildMode.LAUNCHER -> "$launcherEdition • $launcherPlatform • $launcherVersion"
+    }
+}
 
 data class GeneratedFile(
     val path: String,
