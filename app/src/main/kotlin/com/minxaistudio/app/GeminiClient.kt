@@ -337,6 +337,124 @@ object GeminiClient {
         }
     }
 
+    fun nowTimestamp(): String = currentTimestamp()
+
+    fun createDemoProject(config: BuildConfigState): SavedProject {
+        val projectName = config.projectName.trim().ifBlank { "${config.mode.shortLabel}Demo" }
+        val file = when (config.mode) {
+            BuildMode.PLUGIN -> GeneratedFile(
+                path = "src/main/java/com/minx/demo/DemoPlugin.java",
+                content = """
+                    package com.minx.demo;
+
+                    import org.bukkit.plugin.java.JavaPlugin;
+
+                    public class DemoPlugin extends JavaPlugin {
+                        @Override
+                        public void onEnable() {
+                            getLogger().info("$projectName enabled on ${config.pluginPlatform}");
+                        }
+                    }
+                """.trimIndent()
+            )
+            BuildMode.MOD -> GeneratedFile(
+                path = "src/main/java/com/minx/demo/DemoMod.java",
+                content = "// Demo ${config.modLoader} mod for Minecraft ${config.modVersion}\n"
+            )
+            BuildMode.APP -> GeneratedFile(
+                path = "app/src/main/kotlin/Main.kt",
+                content = "// Demo ${config.appTarget} (${config.appStack}): $projectName\n"
+            )
+            BuildMode.SCRIPT -> GeneratedFile(
+                path = "install.sh",
+                content = "#!/usr/bin/env bash\necho \"Setting up $projectName on ${config.scriptEnv}\"\n"
+            )
+            BuildMode.LAUNCHER -> GeneratedFile(
+                path = "src/main/kotlin/LauncherApp.kt",
+                content = "// Demo ${config.launcherEdition} (${config.launcherPlatform}) for MC ${config.launcherVersion}\n"
+            )
+        }
+        return SavedProject(
+            name = projectName,
+            mode = config.mode,
+            summary = "Sample blueprint (${config.summaryLine()})",
+            modelUsed = "local-demo",
+            createdAt = currentTimestamp(),
+            prompt = config.prompt.trim().ifBlank { "Sample project blueprint" },
+            files = listOf(file)
+        )
+    }
+
+    suspend fun testGeminiKey(
+        settings: StudioSettingsState,
+        onLog: (LogLevel, String) -> Unit
+    ): ApiCheckResult {
+        onLog(LogLevel.INFO, "Testing Gemini API key...")
+        val res = checkApiKey(settings.geminiApiKey)
+        onLog(if (res.success) LogLevel.SUCCESS else LogLevel.ERROR, res.message)
+        return res
+    }
+
+    suspend fun fetchAvailableModels(
+        apiKey: String,
+        onLog: (LogLevel, String) -> Unit
+    ): ModelDiscoveryResult {
+        onLog(LogLevel.INFO, "Fetching available Gemini models...")
+        val res = discoverModels(apiKey)
+        onLog(if (res.success) LogLevel.SUCCESS else LogLevel.ERROR, res.message)
+        return res
+    }
+
+    suspend fun verifyGitHubToken(
+        pat: String,
+        onLog: (LogLevel, String) -> Unit
+    ): ApiCheckResult = withContext(Dispatchers.IO) {
+        val cleanToken = pat.trim()
+        if (cleanToken.isEmpty()) {
+            val res = ApiCheckResult(false, "GitHub PAT is empty")
+            onLog(LogLevel.ERROR, res.message)
+            return@withContext res
+        }
+        try {
+            onLog(LogLevel.INFO, "Verifying GitHub token...")
+            val conn = (URL("https://api.github.com/user").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Authorization", "Bearer $cleanToken")
+                setRequestProperty("Accept", "application/vnd.github+json")
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 20_000
+            }
+            val code = conn.responseCode
+            val body = readStream(if (code in 200..299) conn.inputStream else conn.errorStream)
+            conn.disconnect()
+            if (code in 200..299) {
+                val login = JSONObject(body).optString("login", "")
+                val res = ApiCheckResult(true, "GitHub connected: @$login", detail = login)
+                onLog(LogLevel.SUCCESS, res.message)
+                res
+            } else {
+                val res = ApiCheckResult(false, "HTTP $code: ${extractApiError(body)}")
+                onLog(LogLevel.ERROR, res.message)
+                res
+            }
+        } catch (t: Throwable) {
+            val res = ApiCheckResult(false, t.message ?: "GitHub verification failed")
+            onLog(LogLevel.ERROR, res.message)
+            res
+        }
+    }
+
+    suspend fun pushProjectToGitHub(
+        pat: String,
+        project: SavedProject,
+        onLog: (LogLevel, String) -> Unit
+    ): GitHubPushResult = pushProjectToGitHub(
+        project = project,
+        token = pat,
+        ownerHint = "",
+        onLog = onLog
+    )
+
     private fun callGenerateContent(
         apiKey: String,
         model: String,
@@ -434,7 +552,7 @@ object GeminiClient {
             BuildMode.MOD -> "Loader: ${config.modLoader} | MC Version: ${config.modVersion} | Java: ${config.modJava} | Legacy Support: ${config.modLegacySupport}"
             BuildMode.APP -> "Target: ${config.appTarget} | Stack: ${config.appStack}"
             BuildMode.SCRIPT -> "Type: ${config.scriptType} | Env: ${config.scriptEnv}"
-            BuildMode.LAUNCHER -> "Edition: ${config.launcherEdition} | Platform: ${config.launcherPlatform}"
+            BuildMode.LAUNCHER -> "Edition: ${config.launcherEdition} | Platform: ${config.launcherPlatform} | Version: ${config.launcherVersion} | Branding: ${config.launcherCustomBranding} | ModManager: ${config.launcherModManager} | AutoUpdater: ${config.launcherAutoUpdater}"
         }
         return """
             You are Minx AI Studio code generator.
