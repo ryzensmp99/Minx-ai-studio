@@ -429,7 +429,7 @@ private fun MinxStudioRoot(storage: StudioStorage) {
                                     appendLog(LogLevel.INFO, "Console cleared.")
                                 },
                                 onCopyAll = {
-                                    val text = logs.joinToString("\n") { "[${it.timestamp}] [${it.level.tag}] ${it.message}" }
+                                    val text = logs.joinToString("\n") { "[${it.timestamp}] [${it.level.name}] ${it.message}" }
                                     safeCopyText(context, "Minx AI Studio Logs", text)
                                 }
                             )
@@ -1038,14 +1038,12 @@ private fun BuildTab(
                                 onCheckedChange = { onConfigChange(config.copy(launcherModManager = it)) }
                             )
                             ToggleRow(
-                                title = "Auto-Updater + Dual Auth (MS / Offline)",
+                                title = "Auto-Updater",
                                 subtitle = "Version manifest checks & safe account switcher",
-                                checked = config.launcherAutoUpdater && config.launcherDualAuth,
+                                checked = config.launcherAutoUpdater,
                                 settings = settings,
                                 onCheckedChange = {
-                                    onConfigChange(
-                                        config.copy(launcherAutoUpdater = it, launcherDualAuth = it)
-                                    )
+                                    onConfigChange(config.copy(launcherAutoUpdater = it))
                                 }
                             )
                         }
@@ -1366,7 +1364,7 @@ private fun LiveTab(
         when (filter) {
             "Models" -> logs.filter { it.level == LogLevel.MODEL || it.level == LogLevel.FALLBACK }
             "Errors" -> logs.filter { it.level == LogLevel.ERROR || it.level == LogLevel.WARN }
-            "Success" -> logs.filter { it.level == LogLevel.SUCCESS || it.level == LogLevel.GITHUB }
+            "Success" -> logs.filter { it.level == LogLevel.SUCCESS || it.level == LogLevel.INFO }
             else -> logs
         }
     }
@@ -1444,7 +1442,6 @@ private fun LiveTab(
                         LogLevel.FALLBACK -> Color(0xFFFBBF24)
                         LogLevel.WARN -> Color(0xFFFB923C)
                         LogLevel.ERROR -> Color(0xFFFB7185)
-                        LogLevel.GITHUB -> Color(0xFFC084FC)
                         LogLevel.INFO -> Color(0xFF94A3B8)
                     }
                     Row(
@@ -1463,7 +1460,7 @@ private fun LiveTab(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = entry.level.tag,
+                            text = entry.level.name,
                             color = badgeColor,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
@@ -1596,7 +1593,7 @@ private fun SettingsTab(
                     settings = settings,
                     onClick = {
                         onUpdateSettings(settings.copy(githubPat = githubPatDraft.trim()))
-                        onLog(LogLevel.GITHUB, "GitHub PAT saved to SharedPreferences.")
+                        onLog(LogLevel.INFO, "GitHub PAT saved to SharedPreferences.")
                         safeToast(context, "GitHub PAT saved")
                     }
                 )
