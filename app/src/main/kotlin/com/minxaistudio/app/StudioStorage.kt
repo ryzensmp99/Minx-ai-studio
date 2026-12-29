@@ -47,7 +47,8 @@ class StudioStorage(context: Context) {
                 secondaryHex = p.getString(KEY_SECONDARY_HEX, "#A855F7") ?: "#A855F7",
                 bgTopHex = p.getString(KEY_BG_TOP_HEX, "#050918") ?: "#050918",
                 bgBottomHex = p.getString(KEY_BG_BOTTOM_HEX, "#0D0720") ?: "#0D0720",
-                glowIntensity = p.getFloat(KEY_GLOW_INTENSITY, 0.80f).coerceIn(0.25f, 1.0f)
+                glowIntensity = p.getFloat(KEY_GLOW_INTENSITY, 0.80f).coerceIn(0.25f, 1.0f),
+                requestTimeoutMinutes = p.getInt(KEY_REQUEST_TIMEOUT_MINUTES, 20).coerceIn(1, 120)
             )
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to load settings, using defaults", t)
@@ -73,6 +74,7 @@ class StudioStorage(context: Context) {
                 ?.putString(KEY_BG_TOP_HEX, state.bgTopHex)
                 ?.putString(KEY_BG_BOTTOM_HEX, state.bgBottomHex)
                 ?.putFloat(KEY_GLOW_INTENSITY, state.glowIntensity.coerceIn(0.25f, 1.0f))
+                ?.putInt(KEY_REQUEST_TIMEOUT_MINUTES, state.requestTimeoutMinutes.coerceIn(1, 120))
                 ?.apply()
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to save settings", t)
@@ -178,6 +180,7 @@ class StudioStorage(context: Context) {
         private const val KEY_BG_TOP_HEX = "bg_top_hex"
         private const val KEY_BG_BOTTOM_HEX = "bg_bottom_hex"
         private const val KEY_GLOW_INTENSITY = "glow_intensity"
+        private const val KEY_REQUEST_TIMEOUT_MINUTES = "request_timeout_minutes"
         private const val KEY_PROJECTS = "saved_projects"
     }
 }
