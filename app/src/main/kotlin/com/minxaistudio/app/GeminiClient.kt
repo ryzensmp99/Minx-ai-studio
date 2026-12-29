@@ -47,6 +47,8 @@ object GeminiClient {
     private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val DEFAULT_READ_TIMEOUT_MS = 20 * 60_000
+    private const val BATCH_SIZE = 7
+    private const val MAX_BATCHES_LARGE_PROJECT = 8
 
     private data class AttemptResult(
         val ok: Boolean,
@@ -55,100 +57,374 @@ object GeminiClient {
         val retryable: Boolean = true
     )
 
+    private data class PlannedFile(
+        val path: String,
+        val purpose: String
+    )
+
+    private data class KeyModelSlot(
+        val keyLabel: String,
+        val apiKey: String,
+        val model: String
+    )
+
     suspend fun generateProject(
         config: BuildConfigState,
         settings: StudioSettingsState,
         onLog: (LogLevel, String) -> Unit,
-        onModelChanged: (String) -> Unit
+        onModelChanged: (String) -> Unit,
+        onAttemptsUpdated: (List<AttemptTrackerItem>) -> Unit = {}
     ): GenerationOutcome = withContext(Dispatchers.IO) {
-        val apiKey = settings.geminiApiKey.trim()
-        if (apiKey.isEmpty()) {
+        val activeKeys = settings.activeKeys
+        if (activeKeys.isEmpty()) {
             return@withContext GenerationOutcome(
                 success = false,
-                errorMessage = "Gemini API key is empty. Add it in the Settings tab first."
+                errorMessage = "No Gemini API key configured. Add a key in Settings first."
             )
         }
 
-        val chain = GeminiModels.buildFallbackChain(
+        val effectiveModels = settings.effectiveModels
+        if (effectiveModels.isEmpty()) {
+            return@withContext GenerationOutcome(
+                success = false,
+                errorMessage = "No models available for your API key(s). Save or sync keys in Settings."
+            )
+        }
+
+        val chainModels = GeminiModels.buildFallbackChain(
             selectedModel = settings.defaultModel,
             smartFallbackEnabled = settings.smartFallbackEnabled,
-            extraModels = settings.extraModels
+            orderedModels = effectiveModels,
+            deletedModels = settings.deletedModels,
+            maxAttempts = settings.maxAttempts
+        )
+        if (chainModels.isEmpty()) {
+            return@withContext GenerationOutcome(
+                success = false,
+                errorMessage = "All models are deleted or empty."
+            )
+        }
+
+        val slots = buildKeyModelSlots(
+            keys = activeKeys,
+            models = chainModels,
+            maxAttempts = settings.maxAttempts
         )
 
         val timeoutMinutes = settings.requestTimeoutMinutes.coerceIn(1, 120)
         val timeoutMs = timeoutMinutes * 60_000
+        val wantsLargeProject = isLargeProjectRequest(config)
 
-        val fullPrompt = buildGenerationPrompt(config)
+        val tracker = slots.mapIndexed { idx, slot ->
+            AttemptTrackerItem(
+                attemptNumber = idx + 1,
+                model = slot.model,
+                status = AttemptStatus.PENDING,
+                detail = slot.keyLabel
+            )
+        }.toMutableList()
+        onAttemptsUpdated(tracker.toList())
+
         val attempted = mutableListOf<String>()
         val errors = mutableListOf<String>()
 
         onLog(
             LogLevel.INFO,
-            "Build queue ready | Mode: ${config.mode.title} | Smart Fallback: ${if (settings.smartFallbackEnabled) "ON" else "OFF"} | Timeout: ${timeoutMinutes}m/model"
+            "Build queue ready | Mode: ${config.mode.title} | Keys: ${activeKeys.size} | Max Attempts: ${slots.size} | Timeout: ${timeoutMinutes}m | Multi-File: ${if (wantsLargeProject) "LARGE (25-60)" else "STANDARD"}"
         )
-        onLog(LogLevel.INFO, "Priority chain (${chain.size}): ${chain.joinToString(" -> ")}")
 
-        for ((index, model) in chain.withIndex()) {
-            attempted.add(model)
-            onModelChanged(model)
-            onLog(LogLevel.MODEL, "Attempt ${index + 1}/${chain.size}: Calling $model (timeout ${timeoutMinutes}m)...")
+        val projectName = config.projectName.trim().ifBlank { "${config.mode.shortLabel}Project" }
+        val singlePrompt = buildGenerationPrompt(
+            config = config,
+            projectName = projectName,
+            targetFileHint = if (wantsLargeProject) "25-40" else "6-12"
+        )
 
-            val attempt = callGenerateContent(
-                apiKey = apiKey,
-                model = model,
-                prompt = fullPrompt,
-                readTimeoutMs = timeoutMs
+        var bestModelUsed = ""
+        val collectedFiles = linkedMapOf<String, GeneratedFile>()
+        var projectSummary = ""
+
+        val firstPass = callSlotsWithFallback(
+            slots = slots,
+            tracker = tracker,
+            prompt = singlePrompt,
+            readTimeoutMs = timeoutMs,
+            smartFallbackEnabled = settings.smartFallbackEnabled,
+            attempted = attempted,
+            errors = errors,
+            onLog = onLog,
+            onModelChanged = onModelChanged,
+            onAttemptsUpdated = onAttemptsUpdated
+        )
+
+        if (firstPass != null) {
+            val (usedModel, rawText) = firstPass
+            bestModelUsed = usedModel
+            val parsed = parseProjectOutput(
+                rawText = rawText,
+                config = config,
+                modelUsed = usedModel,
+                preferredName = projectName
             )
-            if (attempt.ok && !attempt.text.isNullOrBlank()) {
-                onLog(LogLevel.SUCCESS, "$model responded successfully (${attempt.text.length} chars)")
-                val parsed = parseProjectOutput(rawText = attempt.text, config = config, modelUsed = model)
-                onLog(
-                    LogLevel.SUCCESS,
-                    "Generated ${parsed.files.size} file(s) for '${parsed.name}' using $model"
-                )
-                return@withContext GenerationOutcome(
-                    success = true,
-                    project = parsed,
-                    modelUsed = model,
-                    attemptedModels = attempted
-                )
-            }
+            projectSummary = parsed.summary
+            parsed.files.forEach { collectedFiles[normalizePath(it.path)] = it }
+            onLog(LogLevel.SUCCESS, "Pass 1 parsed ${collectedFiles.size} file(s) from $usedModel")
+        }
 
-            val reason = attempt.errorMessage.ifBlank { "Empty response" }
-            errors.add("$model: $reason")
-
-            if (!attempt.retryable) {
-                onLog(LogLevel.ERROR, "Fatal error on $model (stopping fallback): $reason")
-                return@withContext GenerationOutcome(
-                    success = false,
-                    attemptedModels = attempted,
-                    errorMessage = reason
-                )
-            }
-
-            if (index < chain.lastIndex && settings.smartFallbackEnabled) {
-                val nextModel = chain[index + 1]
-                onLog(LogLevel.FALLBACK, "$model failed ($reason). Auto-switching to $nextModel (${timeoutMinutes}m timeout)...")
+        if (wantsLargeProject || collectedFiles.size <= 1) {
+            val orderedChain = if (bestModelUsed.isNotBlank()) {
+                listOf(bestModelUsed) + chainModels.filterNot { it.equals(bestModelUsed, ignoreCase = true) }
             } else {
-                onLog(LogLevel.ERROR, "$model failed ($reason). No more fallback models.")
+                chainModels
+            }
+            val batchSlots = buildKeyModelSlots(
+                keys = activeKeys,
+                models = orderedChain,
+                maxAttempts = settings.maxAttempts
+            )
+
+            val planTargetCount = if (wantsLargeProject) BATCH_SIZE * MAX_BATCHES_LARGE_PROJECT else 14
+            onLog(LogLevel.INFO, "Planning multi-file manifest (target up to $planTargetCount files)...")
+
+            val planPrompt = buildManifestPrompt(config, projectName, planTargetCount)
+            val planResult = callSlotsWithFallback(
+                slots = batchSlots,
+                tracker = tracker,
+                prompt = planPrompt,
+                readTimeoutMs = timeoutMs,
+                smartFallbackEnabled = settings.smartFallbackEnabled,
+                attempted = attempted,
+                errors = errors,
+                onLog = onLog,
+                onModelChanged = onModelChanged,
+                onAttemptsUpdated = onAttemptsUpdated
+            )
+
+            val plannedFiles = if (planResult != null) {
+                if (bestModelUsed.isBlank()) bestModelUsed = planResult.first
+                parseManifest(planResult.second, config)
+            } else {
+                defaultManifestForMode(config, count = if (wantsLargeProject) 28 else 8)
+            }
+
+            val remaining = plannedFiles.filterNot { collectedFiles.containsKey(normalizePath(it.path)) }
+            val batches = remaining.chunked(BATCH_SIZE).take(if (wantsLargeProject) MAX_BATCHES_LARGE_PROJECT else 2)
+
+            onLog(LogLevel.INFO, "Generating ${remaining.size} additional file(s) across ${batches.size} batch(es)...")
+
+            for ((batchIdx, batch) in batches.withIndex()) {
+                val batchPrompt = buildBatchPrompt(
+                    config = config,
+                    projectName = projectName,
+                    batch = batch,
+                    existingPaths = collectedFiles.keys.take(40)
+                )
+                val batchResult = callSlotsWithFallback(
+                    slots = batchSlots,
+                    tracker = tracker,
+                    prompt = batchPrompt,
+                    readTimeoutMs = timeoutMs,
+                    smartFallbackEnabled = settings.smartFallbackEnabled,
+                    attempted = attempted,
+                    errors = errors,
+                    onLog = onLog,
+                    onModelChanged = onModelChanged,
+                    onAttemptsUpdated = onAttemptsUpdated
+                )
+
+                if (batchResult != null) {
+                    bestModelUsed = batchResult.first
+                    val parsedBatch = parseProjectOutput(
+                        rawText = batchResult.second,
+                        config = config,
+                        modelUsed = batchResult.first,
+                        preferredName = projectName
+                    )
+                    var addedInBatch = 0
+                    parsedBatch.files.forEach { file ->
+                        val norm = normalizePath(file.path)
+                        if (norm.isNotBlank() && file.content.isNotBlank()) {
+                            collectedFiles[norm] = GeneratedFile(path = norm, content = file.content)
+                            addedInBatch++
+                        }
+                    }
+                    onLog(LogLevel.SUCCESS, "Batch ${batchIdx + 1}/${batches.size} merged $addedInBatch file(s) (total: ${collectedFiles.size})")
+                } else {
+                    onLog(LogLevel.WARN, "Batch ${batchIdx + 1}/${batches.size} failed; keeping ${collectedFiles.size} file(s).")
+                }
             }
         }
 
+        if (collectedFiles.isEmpty()) {
+            return@withContext GenerationOutcome(
+                success = false,
+                attemptedModels = attempted,
+                errorMessage = "All ${attempted.size} attempt(s) failed. Last error: ${errors.lastOrNull().orEmpty()}"
+            )
+        }
+
+        val finalProject = SavedProject(
+            id = config.editingProjectId ?: java.util.UUID.randomUUID().toString(),
+            name = projectName,
+            mode = config.mode,
+            summary = projectSummary.ifBlank { "Generated ${collectedFiles.size} files with $bestModelUsed" },
+            modelUsed = bestModelUsed.ifBlank { chainModels.first() },
+            createdAt = currentTimestamp(),
+            prompt = config.prompt.trim(),
+            files = collectedFiles.values.toList(),
+            lastBuildError = ""
+        )
+
+        onLog(LogLevel.SUCCESS, "Build complete: '${finalProject.name}' (${finalProject.files.size} files) via ${finalProject.modelUsed}")
         GenerationOutcome(
-            success = false,
-            attemptedModels = attempted,
-            errorMessage = "All ${attempted.size} model(s) failed. Last error: ${errors.lastOrNull().orEmpty()}"
+            success = true,
+            project = finalProject,
+            modelUsed = finalProject.modelUsed,
+            attemptedModels = attempted
+        )
+    }
+
+    private fun buildKeyModelSlots(
+        keys: List<ApiKeyEntry>,
+        models: List<String>,
+        maxAttempts: Int
+    ): List<KeyModelSlot> {
+        val limit = maxAttempts.coerceIn(1, 50)
+        val out = mutableListOf<KeyModelSlot>()
+        for (attemptIdx in 0 until limit) {
+            val keyEntry = keys[attemptIdx % keys.size]
+            val model = models[attemptIdx % models.size]
+            out.add(
+                KeyModelSlot(
+                    keyLabel = keyEntry.label.ifBlank { "Key ${(attemptIdx % keys.size) + 1}" },
+                    apiKey = keyEntry.key.trim(),
+                    model = GeminiModels.normalizeId(model)
+                )
+            )
+        }
+        return out
+    }
+
+    private fun callSlotsWithFallback(
+        slots: List<KeyModelSlot>,
+        tracker: MutableList<AttemptTrackerItem>,
+        prompt: String,
+        readTimeoutMs: Int,
+        smartFallbackEnabled: Boolean,
+        attempted: MutableList<String>,
+        errors: MutableList<String>,
+        onLog: (LogLevel, String) -> Unit,
+        onModelChanged: (String) -> Unit,
+        onAttemptsUpdated: (List<AttemptTrackerItem>) -> Unit
+    ): Pair<String, String>? {
+        val count = if (smartFallbackEnabled) slots.size else 1
+        for (index in 0 until count) {
+            val slot = slots[index]
+            attempted.add(slot.model)
+            onModelChanged(slot.model)
+
+            if (index < tracker.size) {
+                tracker[index] = tracker[index].copy(
+                    model = slot.model,
+                    status = AttemptStatus.RUNNING,
+                    detail = slot.keyLabel
+                )
+                onAttemptsUpdated(tracker.toList())
+            }
+            onLog(LogLevel.MODEL, "Attempt ${index + 1}/${count}: Calling ${slot.model} (${slot.keyLabel}, ${readTimeoutMs / 60_000}m)...")
+
+            val attempt = callGenerateContent(
+                apiKey = slot.apiKey,
+                model = slot.model,
+                prompt = prompt,
+                readTimeoutMs = readTimeoutMs
+            )
+
+            if (attempt.ok && !attempt.text.isNullOrBlank()) {
+                if (index < tracker.size) {
+                    tracker[index] = tracker[index].copy(status = AttemptStatus.SUCCESS, detail = "OK")
+                    onAttemptsUpdated(tracker.toList())
+                }
+                onLog(LogLevel.SUCCESS, "${slot.model} responded (${attempt.text.length} chars)")
+                return slot.model to attempt.text
+            }
+
+            val reason = attempt.errorMessage.ifBlank { "Empty response" }
+            errors.add("${slot.model}: $reason")
+            if (index < tracker.size) {
+                tracker[index] = tracker[index].copy(status = AttemptStatus.FAILED, detail = reason.take(40))
+                onAttemptsUpdated(tracker.toList())
+            }
+
+            if (!attempt.retryable) {
+                onLog(LogLevel.ERROR, "Fatal error on ${slot.model}: $reason")
+                return null
+            }
+
+            if (index + 1 < count && smartFallbackEnabled) {
+                val nextSlot = slots[index + 1]
+                onLog(LogLevel.FALLBACK, "Attempt ${index + 1} failed ($reason) -> Auto-fallback to Attempt ${index + 2}: ${nextSlot.model} (${nextSlot.keyLabel})")
+            } else {
+                onLog(LogLevel.ERROR, "Attempt ${index + 1} failed ($reason).")
+            }
+        }
+        return null
+    }
+
+    suspend fun discoverModelsForKeys(
+        keys: List<ApiKeyEntry>,
+        onLog: (LogLevel, String) -> Unit
+    ): ModelDiscoveryResult = withContext(Dispatchers.IO) {
+        val active = keys.filter { it.enabled && it.key.isNotBlank() }
+        if (active.isEmpty()) {
+            return@withContext ModelDiscoveryResult(
+                success = false,
+                models = emptyList(),
+                message = "No API key added. Models remain empty."
+            )
+        }
+
+        val merged = LinkedHashMap<String, String>()
+        var successCount = 0
+        val errList = mutableListOf<String>()
+
+        for (entry in active) {
+            val res = discoverModels(entry.key)
+            if (res.success) {
+                successCount++
+                res.models.forEach { m ->
+                    val norm = GeminiModels.normalizeId(m)
+                    val key = norm.lowercase()
+                    if (norm.isNotBlank() && !merged.containsKey(key)) {
+                        merged[key] = norm
+                    }
+                }
+                onLog(LogLevel.INFO, "Synced ${res.models.size} models from '${entry.label.ifBlank { "Key" }}'")
+            } else {
+                errList.add("${entry.label}: ${res.message}")
+                onLog(LogLevel.WARN, "Sync failed for '${entry.label}': ${res.message}")
+            }
+        }
+
+        if (successCount == 0) {
+            return@withContext ModelDiscoveryResult(
+                success = false,
+                models = emptyList(),
+                message = errList.firstOrNull() ?: "Failed to fetch models from API key(s)."
+            )
+        }
+
+        val list = merged.values.toList()
+        ModelDiscoveryResult(
+            success = true,
+            models = list,
+            message = "Synced ${list.size} model(s) from $successCount key(s)."
         )
     }
 
     suspend fun checkApiKey(apiKey: String): ApiCheckResult = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
-        if (cleanKey.isEmpty()) {
-            return@withContext ApiCheckResult(
-                success = false,
-                message = "API key is empty"
-            )
-        }
+        if (cleanKey.isEmpty()) return@withContext ApiCheckResult(false, "API key is empty")
         try {
             val encodedKey = URLEncoder.encode(cleanKey, "UTF-8")
             val conn = (URL("$BASE_URL/models?key=$encodedKey").openConnection() as HttpURLConnection).apply {
@@ -161,33 +437,18 @@ object GeminiClient {
             conn.disconnect()
             if (code in 200..299) {
                 val modelsArr = JSONObject(body).optJSONArray("models") ?: JSONArray()
-                ApiCheckResult(
-                    success = true,
-                    message = "Gemini API key is valid",
-                    detail = "${modelsArr.length()} model(s) visible | Default: ${GeminiModels.DEFAULT_MODEL}"
-                )
+                ApiCheckResult(true, "Gemini API key valid", "${modelsArr.length()} model(s) available")
             } else {
-                ApiCheckResult(
-                    success = false,
-                    message = "HTTP $code: ${extractApiError(body)}"
-                )
+                ApiCheckResult(false, "HTTP $code: ${extractApiError(body)}")
             }
         } catch (t: Throwable) {
-            ApiCheckResult(
-                success = false,
-                message = t.message ?: "Network error"
-            )
+            ApiCheckResult(false, t.message ?: "Network error")
         }
     }
 
     suspend fun discoverModels(apiKey: String): ModelDiscoveryResult = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
-        if (cleanKey.isEmpty()) {
-            return@withContext ModelDiscoveryResult(
-                success = false,
-                message = "Add a Gemini API key first."
-            )
-        }
+        if (cleanKey.isEmpty()) return@withContext ModelDiscoveryResult(false, message = "Add a Gemini API key first.")
         try {
             val encodedKey = URLEncoder.encode(cleanKey, "UTF-8")
             val conn = (URL("$BASE_URL/models?key=$encodedKey").openConnection() as HttpURLConnection).apply {
@@ -198,20 +459,16 @@ object GeminiClient {
             val code = conn.responseCode
             val body = readStream(if (code in 200..299) conn.inputStream else conn.errorStream)
             conn.disconnect()
-
             if (code !in 200..299) {
-                return@withContext ModelDiscoveryResult(
-                    success = false,
-                    message = "HTTP $code: ${extractApiError(body)}"
-                )
+                return@withContext ModelDiscoveryResult(false, message = "HTTP $code: ${extractApiError(body)}")
             }
 
             val discovered = mutableListOf<String>()
             val modelsArr = JSONObject(body).optJSONArray("models") ?: JSONArray()
             for (i in 0 until modelsArr.length()) {
                 val obj = modelsArr.optJSONObject(i) ?: continue
-                val rawName = obj.optString("name", "").removePrefix("models/").trim()
-                if (!rawName.startsWith("gemini", ignoreCase = true)) continue
+                val rawName = GeminiModels.normalizeId(obj.optString("name", ""))
+                if (rawName.isBlank()) continue
                 val methods = obj.optJSONArray("supportedGenerationMethods")
                 var supportsGenerate = methods == null
                 if (methods != null) {
@@ -222,36 +479,24 @@ object GeminiClient {
                         }
                     }
                 }
-                if (supportsGenerate) discovered.add(rawName)
+                if (supportsGenerate && discovered.none { it.equals(rawName, ignoreCase = true) }) {
+                    discovered.add(rawName)
+                }
             }
-
-            val ordered = GeminiModels.buildOrderedList(discovered)
-            ModelDiscoveryResult(
-                success = true,
-                models = ordered,
-                message = "Discovered ${discovered.size} Gemini model(s). Priority chain locked to ${GeminiModels.PRIORITY_MODELS.size} default model(s)."
-            )
+            ModelDiscoveryResult(success = true, models = discovered, message = "Discovered ${discovered.size} model(s).")
         } catch (t: Throwable) {
-            ModelDiscoveryResult(
-                success = false,
-                message = t.message ?: "Model discovery failed"
-            )
+            ModelDiscoveryResult(false, message = t.message ?: "Model discovery failed")
         }
     }
 
     suspend fun pushProjectToGitHub(
         project: SavedProject,
         token: String,
-        ownerHint: String,
+        usernameHint: String,
         onLog: (LogLevel, String) -> Unit
     ): GitHubPushResult = withContext(Dispatchers.IO) {
         val cleanToken = token.trim()
-        if (cleanToken.isEmpty()) {
-            return@withContext GitHubPushResult(
-                success = false,
-                message = "GitHub Personal Access Token is empty."
-            )
-        }
+        if (cleanToken.isEmpty()) return@withContext GitHubPushResult(false, message = "GitHub PAT is empty.")
         try {
             onLog(LogLevel.INFO, "Verifying GitHub token...")
             val userConn = (URL("https://api.github.com/user").openConnection() as HttpURLConnection).apply {
@@ -265,13 +510,10 @@ object GeminiClient {
             val userBody = readStream(if (userCode in 200..299) userConn.inputStream else userConn.errorStream)
             userConn.disconnect()
             if (userCode !in 200..299) {
-                return@withContext GitHubPushResult(
-                    success = false,
-                    message = "GitHub auth failed (HTTP $userCode): ${extractApiError(userBody)}"
-                )
+                return@withContext GitHubPushResult(false, message = "GitHub auth failed (HTTP $userCode): ${extractApiError(userBody)}")
             }
 
-            val login = JSONObject(userBody).optString("login", "").ifBlank { ownerHint.trim() }
+            val login = usernameHint.trim().ifBlank { JSONObject(userBody).optString("login", "") }
             val repoName = sanitizeRepoName(project.name)
             onLog(LogLevel.INFO, "Preparing repository $login/$repoName...")
 
@@ -295,20 +537,17 @@ object GeminiClient {
             val createBody = readStream(if (createCode in 200..299) createConn.inputStream else createConn.errorStream)
             createConn.disconnect()
             if (createCode !in 200..299 && createCode != 422) {
-                return@withContext GitHubPushResult(
-                    success = false,
-                    message = "Repo create failed (HTTP $createCode): ${extractApiError(createBody)}"
-                )
+                return@withContext GitHubPushResult(false, message = "Repo create failed (HTTP $createCode): ${extractApiError(createBody)}")
             }
 
             val encodedOwner = URLEncoder.encode(login, "UTF-8")
             val encodedRepo = URLEncoder.encode(repoName, "UTF-8")
             for (file in project.files) {
-                val cleanPath = file.path.trim().trimStart('/')
+                val cleanPath = normalizePath(file.path)
                 if (cleanPath.isEmpty()) continue
                 val encodedContent = Base64.encodeToString(file.content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
                 val filePayload = JSONObject().apply {
-                    put("message", "Add $cleanPath via Minx AI Studio")
+                    put("message", "Update $cleanPath via Minx AI Studio")
                     put("content", encodedContent)
                 }
                 val putUrl = "https://api.github.com/repos/$encodedOwner/$encodedRepo/contents/$cleanPath"
@@ -332,16 +571,117 @@ object GeminiClient {
 
             val repoUrl = "https://github.com/$login/$repoName"
             onLog(LogLevel.SUCCESS, "Pushed project to $repoUrl")
-            GitHubPushResult(
-                success = true,
-                repoUrl = repoUrl,
-                message = "Pushed ${project.files.size} file(s) to $login/$repoName"
-            )
+            GitHubPushResult(true, repoUrl = repoUrl, message = "Pushed ${project.files.size} file(s) to $login/$repoName")
         } catch (t: Throwable) {
-            GitHubPushResult(
-                success = false,
-                message = t.message ?: "GitHub push failed"
-            )
+            GitHubPushResult(false, message = t.message ?: "GitHub push failed")
+        }
+    }
+
+    suspend fun fetchLatestGitHubErrorLog(
+        project: SavedProject,
+        token: String,
+        usernameHint: String
+    ): ApiCheckResult = withContext(Dispatchers.IO) {
+        val cleanToken = token.trim()
+        if (cleanToken.isEmpty()) {
+            return@withContext ApiCheckResult(false, "GitHub PAT is empty", project.lastBuildError)
+        }
+        try {
+            var owner = usernameHint.trim()
+            if (owner.isBlank()) {
+                val uConn = (URL("https://api.github.com/user").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    setRequestProperty("Authorization", "Bearer $cleanToken")
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = 15_000
+                }
+                val uCode = uConn.responseCode
+                val uBody = readStream(if (uCode in 200..299) uConn.inputStream else uConn.errorStream)
+                uConn.disconnect()
+                if (uCode in 200..299) owner = JSONObject(uBody).optString("login", "")
+            }
+
+            val repo = if (project.repoUrl.contains("github.com/")) {
+                project.repoUrl.substringAfter("github.com/").trim('/')
+            } else {
+                "$owner/${sanitizeRepoName(project.name)}"
+            }
+
+            val runsUrl = "https://api.github.com/repos/$repo/actions/runs?per_page=5"
+            val conn = (URL(runsUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Authorization", "Bearer $cleanToken")
+                setRequestProperty("Accept", "application/vnd.github+json")
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 20_000
+            }
+            val code = conn.responseCode
+            val body = readStream(if (code in 200..299) conn.inputStream else conn.errorStream)
+            conn.disconnect()
+
+            if (code !in 200..299) {
+                return@withContext ApiCheckResult(
+                    false,
+                    "HTTP $code fetching Actions runs",
+                    project.lastBuildError.ifBlank { extractApiError(body) }
+                )
+            }
+
+            val runs = JSONObject(body).optJSONArray("workflow_runs") ?: JSONArray()
+            var failedRun: JSONObject? = null
+            for (i in 0 until runs.length()) {
+                val run = runs.optJSONObject(i) ?: continue
+                if (run.optString("conclusion", "").equals("failure", ignoreCase = true)) {
+                    failedRun = run
+                    break
+                }
+            }
+            if (failedRun == null) {
+                return@withContext ApiCheckResult(true, "No failed workflow run found on $repo", project.lastBuildError)
+            }
+
+            val runId = failedRun.optLong("id", -1L)
+            val runName = failedRun.optString("name", "Workflow")
+            val htmlUrl = failedRun.optString("html_url", "")
+
+            val jobsConn = (URL("https://api.github.com/repos/$repo/actions/runs/$runId/jobs").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Authorization", "Bearer $cleanToken")
+                setRequestProperty("Accept", "application/vnd.github+json")
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 20_000
+            }
+            val jobsCode = jobsConn.responseCode
+            val jobsBody = readStream(if (jobsCode in 200..299) jobsConn.inputStream else jobsConn.errorStream)
+            jobsConn.disconnect()
+
+            val summary = buildString {
+                appendLine("Repo: $repo")
+                appendLine("Workflow: $runName (#$runId)")
+                if (htmlUrl.isNotBlank()) appendLine("URL: $htmlUrl")
+                appendLine("---")
+                if (jobsCode in 200..299) {
+                    val jobs = JSONObject(jobsBody).optJSONArray("jobs") ?: JSONArray()
+                    for (j in 0 until jobs.length()) {
+                        val job = jobs.optJSONObject(j) ?: continue
+                        if (job.optString("conclusion") == "failure") {
+                            appendLine("Job: ${job.optString("name")}")
+                            val steps = job.optJSONArray("steps") ?: JSONArray()
+                            for (s in 0 until steps.length()) {
+                                val step = steps.optJSONObject(s) ?: continue
+                                if (step.optString("conclusion") == "failure") {
+                                    appendLine("  FAIL Step: ${step.optString("name")}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }.trim()
+
+            ApiCheckResult(true, "Fetched failure log for $repo", summary)
+        } catch (t: Throwable) {
+            ApiCheckResult(false, t.message ?: "Error log fetch failed", project.lastBuildError)
         }
     }
 
@@ -349,40 +689,12 @@ object GeminiClient {
 
     fun createDemoProject(config: BuildConfigState): SavedProject {
         val projectName = config.projectName.trim().ifBlank { "${config.mode.shortLabel}Demo" }
-        val file = when (config.mode) {
-            BuildMode.PLUGIN -> GeneratedFile(
-                path = "src/main/java/com/minx/demo/DemoPlugin.java",
-                content = """
-                    package com.minx.demo;
-
-                    import org.bukkit.plugin.java.JavaPlugin;
-
-                    public class DemoPlugin extends JavaPlugin {
-                        @Override
-                        public void onEnable() {
-                            getLogger().info("$projectName enabled on ${config.pluginPlatform}");
-                        }
-                    }
-                """.trimIndent()
-            )
-            BuildMode.MOD -> GeneratedFile(
-                path = "src/main/java/com/minx/demo/DemoMod.java",
-                content = "// Demo ${config.modLoader} mod for Minecraft ${config.modVersion}\n"
-            )
-            BuildMode.APP -> GeneratedFile(
-                path = "app/src/main/kotlin/Main.kt",
-                content = "// Demo ${config.appTarget} (${config.appStack}): $projectName\n"
-            )
-            BuildMode.SCRIPT -> GeneratedFile(
-                path = "install.sh",
-                content = "#!/usr/bin/env bash\necho \"Setting up $projectName on ${config.scriptEnv}\"\n"
-            )
-            BuildMode.LAUNCHER -> GeneratedFile(
-                path = "src/main/kotlin/LauncherApp.kt",
-                content = "// Demo ${config.launcherEdition} (${config.launcherPlatform}) for MC ${config.launcherVersion}\n"
-            )
-        }
+        val file = GeneratedFile(
+            path = "README.md",
+            content = "# $projectName\nMode: ${config.mode.title}\nSpecs: ${config.summaryLine()}\n"
+        )
         return SavedProject(
+            id = config.editingProjectId ?: java.util.UUID.randomUUID().toString(),
             name = projectName,
             mode = config.mode,
             summary = "Sample blueprint (${config.summaryLine()})",
@@ -393,30 +705,15 @@ object GeminiClient {
         )
     }
 
-    suspend fun testGeminiKey(
-        settings: StudioSettingsState,
-        onLog: (LogLevel, String) -> Unit
-    ): ApiCheckResult {
+    suspend fun testGeminiKey(settings: StudioSettingsState, onLog: (LogLevel, String) -> Unit): ApiCheckResult {
+        val key = settings.activeKeys.firstOrNull()?.key ?: settings.geminiApiKey
         onLog(LogLevel.INFO, "Testing Gemini API key...")
-        val res = checkApiKey(settings.geminiApiKey)
+        val res = checkApiKey(key)
         onLog(if (res.success) LogLevel.SUCCESS else LogLevel.ERROR, res.message)
         return res
     }
 
-    suspend fun fetchAvailableModels(
-        apiKey: String,
-        onLog: (LogLevel, String) -> Unit
-    ): ModelDiscoveryResult {
-        onLog(LogLevel.INFO, "Fetching available Gemini models...")
-        val res = discoverModels(apiKey)
-        onLog(if (res.success) LogLevel.SUCCESS else LogLevel.ERROR, res.message)
-        return res
-    }
-
-    suspend fun verifyGitHubToken(
-        pat: String,
-        onLog: (LogLevel, String) -> Unit
-    ): ApiCheckResult = withContext(Dispatchers.IO) {
+    suspend fun verifyGitHubToken(pat: String, onLog: (LogLevel, String) -> Unit): ApiCheckResult = withContext(Dispatchers.IO) {
         val cleanToken = pat.trim()
         if (cleanToken.isEmpty()) {
             val res = ApiCheckResult(false, "GitHub PAT is empty")
@@ -452,99 +749,81 @@ object GeminiClient {
         }
     }
 
-    suspend fun pushProjectToGitHub(
-        pat: String,
-        project: SavedProject,
-        onLog: (LogLevel, String) -> Unit
-    ): GitHubPushResult = pushProjectToGitHub(
-        project = project,
-        token = pat,
-        ownerHint = "",
-        onLog = onLog
-    )
-
     private fun callGenerateContent(
         apiKey: String,
         model: String,
         prompt: String,
         readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS
     ): AttemptResult {
-        var conn: HttpURLConnection? = null
-        return try {
-            val encodedModel = URLEncoder.encode(model.trim().removePrefix("models/"), "UTF-8")
-            val encodedKey = URLEncoder.encode(apiKey.trim(), "UTF-8")
-            val endpoint = "$BASE_URL/models/$encodedModel:generateContent?key=$encodedKey"
+        val tokenBudgets = listOf(16384, 8192)
+        var lastAttempt = AttemptResult(ok = false, errorMessage = "Unknown error", retryable = true)
 
-            val partObj = JSONObject().put("text", prompt)
-            val contentObj = JSONObject().apply {
-                put("role", "user")
-                put("parts", JSONArray().put(partObj))
-            }
-            val payload = JSONObject().apply {
-                put("contents", JSONArray().put(contentObj))
-                put(
-                    "generationConfig",
-                    JSONObject().apply {
-                        put("temperature", 0.7)
-                        put("maxOutputTokens", 8192)
-                    }
-                )
-            }
+        for (budget in tokenBudgets) {
+            var conn: HttpURLConnection? = null
+            try {
+                val encodedModel = URLEncoder.encode(GeminiModels.normalizeId(model), "UTF-8")
+                val encodedKey = URLEncoder.encode(apiKey.trim(), "UTF-8")
+                val endpoint = "$BASE_URL/models/$encodedModel:generateContent?key=$encodedKey"
 
-            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = readTimeoutMs
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-            }
-
-            val code = conn.responseCode
-            val body = readStream(if (code in 200..299) conn.inputStream else conn.errorStream)
-
-            if (code in 200..299) {
-                val text = extractGeneratedText(body)
-                if (text.isBlank()) {
-                    AttemptResult(
-                        ok = false,
-                        errorMessage = "Empty candidate text returned",
-                        retryable = true
+                val payload = JSONObject().apply {
+                    put(
+                        "contents",
+                        JSONArray().put(
+                            JSONObject().apply {
+                                put("role", "user")
+                                put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                            }
+                        )
                     )
-                } else {
-                    AttemptResult(ok = true, text = text, retryable = false)
+                    put(
+                        "generationConfig",
+                        JSONObject().apply {
+                            put("temperature", 0.65)
+                            put("maxOutputTokens", budget)
+                        }
+                    )
                 }
-            } else {
-                val errMsg = extractApiError(body)
-                val retryable = isRetryableError(code, errMsg)
-                AttemptResult(
-                    ok = false,
-                    errorMessage = "HTTP $code: $errMsg",
-                    retryable = retryable
-                )
+
+                conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = readTimeoutMs
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                }
+
+                val code = conn.responseCode
+                val body = readStream(if (code in 200..299) conn.inputStream else conn.errorStream)
+
+                if (code in 200..299) {
+                    val text = extractGeneratedText(body)
+                    return if (text.isBlank()) {
+                        AttemptResult(ok = false, errorMessage = "Empty candidate text returned", retryable = true)
+                    } else {
+                        AttemptResult(ok = true, text = text, retryable = false)
+                    }
+                } else {
+                    val errMsg = extractApiError(body)
+                    val retryable = isRetryableError(code, errMsg)
+                    lastAttempt = AttemptResult(ok = false, errorMessage = "HTTP $code: $errMsg", retryable = retryable)
+                    if (code == 400 && budget > 8192) continue
+                    return lastAttempt
+                }
+            } catch (_: SocketTimeoutException) {
+                return AttemptResult(ok = false, errorMessage = "Timed out after ${readTimeoutMs / 60_000} min", retryable = true)
+            } catch (t: Throwable) {
+                return AttemptResult(ok = false, errorMessage = t.message ?: t.javaClass.simpleName, retryable = true)
+            } finally {
+                conn?.disconnect()
             }
-        } catch (_: SocketTimeoutException) {
-            AttemptResult(
-                ok = false,
-                errorMessage = "Request timed out after ${readTimeoutMs / 60_000} min",
-                retryable = true
-            )
-        } catch (t: Throwable) {
-            AttemptResult(
-                ok = false,
-                errorMessage = t.message ?: t.javaClass.simpleName,
-                retryable = true
-            )
-        } finally {
-            conn?.disconnect()
         }
+        return lastAttempt
     }
 
     private fun isRetryableError(httpCode: Int, message: String): Boolean {
         val lower = message.lowercase(Locale.US)
-        if (lower.contains("api_key_invalid") || lower.contains("api key not valid") || lower.contains("invalid api key")) {
-            return false
-        }
+        if (lower.contains("api_key_invalid") || lower.contains("api key not valid")) return false
         return when (httpCode) {
             401 -> false
             403 -> lower.contains("model") || lower.contains("quota") || lower.contains("rate")
@@ -554,65 +833,136 @@ object GeminiClient {
         }
     }
 
-    private fun buildGenerationPrompt(config: BuildConfigState): String {
-        val titleHint = config.projectName.trim().ifBlank { "MinxProject" }
-        val specs = when (config.mode) {
-            BuildMode.PLUGIN -> "Platform: ${config.pluginPlatform} | MC Version: ${config.pluginVersion} | Java: ${config.pluginJava} | Legacy Support: ${config.legacySupport}"
-            BuildMode.MOD -> "Loader: ${config.modLoader} | MC Version: ${config.modVersion} | Java: ${config.modJava} | Legacy Support: ${config.modLegacySupport}"
-            BuildMode.APP -> "Target: ${config.appTarget} | Stack: ${config.appStack}"
-            BuildMode.SCRIPT -> "Type: ${config.scriptType} | Env: ${config.scriptEnv}"
-            BuildMode.LAUNCHER -> "Edition: ${config.launcherEdition} | Platform: ${config.launcherPlatform} | Version: ${config.launcherVersion} | Branding: ${config.launcherCustomBranding} | ModManager: ${config.launcherModManager} | AutoUpdater: ${config.launcherAutoUpdater}"
+    private fun isLargeProjectRequest(config: BuildConfigState): Boolean {
+        val p = config.prompt.lowercase(Locale.US)
+        val num = Regex("\\b(2[0-9]|[3-9][0-9]|1[0-9]{2})\\b").findAll(p).mapNotNull { it.value.toIntOrNull() }.maxOrNull() ?: 0
+        return num >= 20 || (p.contains("files") && (p.contains("large") || p.contains("huge") || p.contains("mega") || p.contains("multi")))
+    }
+
+    private fun buildGenerationPrompt(config: BuildConfigState, projectName: String, targetFileHint: String): String = """
+        You are Minx AI Studio multi-file code generator.
+        Build Mode: ${config.mode.title}
+        Project Name: $projectName
+        Specs: ${specsForConfig(config)}
+        Target File Count: $targetFileHint modular files.
+
+        User Request:
+        ${config.prompt.trim()}
+
+        Return ONLY a valid JSON object (no markdown fences):
+        {
+          "name": "$projectName",
+          "summary": "Short summary",
+          "files": [
+            { "path": "relative/path/File.ext", "content": "full compilable content" }
+          ]
         }
+    """.trimIndent()
+
+    private fun buildManifestPrompt(config: BuildConfigState, projectName: String, targetCount: Int): String = """
+        Design a modular project file manifest for "$projectName" (${config.mode.title}, ${specsForConfig(config)}).
+        Request: ${config.prompt.trim()}
+
+        Return ONLY valid JSON (no markdown fences):
+        { "files": [ { "path": "path/to/File.ext", "purpose": "short role" } ] }
+        Include roughly $targetCount distinct files.
+    """.trimIndent()
+
+    private fun buildBatchPrompt(
+        config: BuildConfigState,
+        projectName: String,
+        batch: List<PlannedFile>,
+        existingPaths: Collection<String>
+    ): String {
+        val fileList = batch.joinToString("\n") { "- ${it.path}: ${it.purpose}" }
         return """
-            You are Minx AI Studio code generator.
-            Build Mode: ${config.mode.title}
-            Project Name: $titleHint
-            Specs: $specs
+            Generate complete contents for ONLY these files of "$projectName" (${config.mode.title}, ${specsForConfig(config)}):
+            $fileList
 
-            User Request:
-            ${config.prompt.trim()}
+            Existing paths: ${existingPaths.take(25).joinToString(", ")}
+            Request: ${config.prompt.trim()}
 
-            Return ONLY a valid JSON object matching this exact schema (no markdown fences):
-            {
-              "name": "$titleHint",
-              "summary": "Short summary of the generated project",
-              "files": [
-                {
-                  "path": "relative/path/File.ext",
-                  "content": "full compilable file content"
-                }
-              ]
-            }
+            Return ONLY valid JSON (no markdown fences):
+            { "name": "$projectName", "files": [ { "path": "exact/path", "content": "full content" } ] }
         """.trimIndent()
+    }
+
+    private fun specsForConfig(config: BuildConfigState): String = when (config.mode) {
+        BuildMode.PLUGIN -> "Platform: ${config.pluginPlatform} | MC: ${config.pluginVersion} | Java: ${config.pluginJava}"
+        BuildMode.MOD -> "Loader: ${config.modLoader} | MC: ${config.modVersion} | Java: ${config.modJava}"
+        BuildMode.APP -> "Target: ${config.appTarget} | Stack: ${config.appStack}"
+        BuildMode.SCRIPT -> "Type: ${config.scriptType} | Env: ${config.scriptEnv}"
+        BuildMode.LAUNCHER -> "Edition: ${config.launcherEdition} | Platform: ${config.launcherPlatform} | Version: ${config.launcherVersion}"
+    }
+
+    private fun parseManifest(rawText: String, config: BuildConfigState): List<PlannedFile> {
+        val cleaned = stripCodeFences(rawText)
+        val out = mutableListOf<PlannedFile>()
+        try {
+            val start = cleaned.indexOf('{')
+            val end = cleaned.lastIndexOf('}')
+            if (start >= 0 && end > start) {
+                val arr = JSONObject(cleaned.substring(start, end + 1)).optJSONArray("files")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val p = normalizePath(obj.optString("path", ""))
+                        if (p.isNotBlank()) out.add(PlannedFile(p, obj.optString("purpose", "module")))
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return if (out.isNotEmpty()) out.distinctBy { it.path } else defaultManifestForMode(config, 28)
+    }
+
+    private fun defaultManifestForMode(config: BuildConfigState, count: Int): List<PlannedFile> {
+        val base = when (config.mode) {
+            BuildMode.PLUGIN -> listOf(
+                "pom.xml", "src/main/resources/plugin.yml", "src/main/resources/config.yml",
+                "src/main/java/com/minx/plugin/CorePlugin.java",
+                "src/main/java/com/minx/plugin/gui/GuiManager.java",
+                "src/main/java/com/minx/plugin/gui/MainHubGui.java",
+                "src/main/java/com/minx/plugin/gui/KitsGui.java",
+                "src/main/java/com/minx/plugin/gui/HomesGui.java",
+                "src/main/java/com/minx/plugin/gui/WarpsGui.java",
+                "src/main/java/com/minx/plugin/gui/SettingsGui.java",
+                "src/main/java/com/minx/plugin/listeners/InventoryClickListener.java",
+                "src/main/java/com/minx/plugin/commands/MenuCommand.java",
+                "src/main/java/com/minx/plugin/managers/PlayerDataManager.java",
+                "src/main/java/com/minx/plugin/utils/ColorUtil.java",
+                "README.md"
+            )
+            else -> listOf("README.md", "src/main/Main.kt", "config.json")
+        }
+        return base.take(count).map { PlannedFile(it, "module") }
     }
 
     private fun parseProjectOutput(
         rawText: String,
         config: BuildConfigState,
-        modelUsed: String
+        modelUsed: String,
+        preferredName: String
     ): SavedProject {
-        val fallbackName = config.projectName.trim().ifBlank { "${config.mode.shortLabel}Project" }
         val cleaned = stripCodeFences(rawText)
-        val files = mutableListOf<GeneratedFile>()
-        var name = fallbackName
+        val files = linkedMapOf<String, GeneratedFile>()
+        var name = preferredName
         var summary = "Generated with $modelUsed (${config.mode.title})"
 
         try {
-            val jsonStart = cleaned.indexOf('{')
-            val jsonEnd = cleaned.lastIndexOf('}')
-            if (jsonStart >= 0 && jsonEnd > jsonStart) {
-                val obj = JSONObject(cleaned.substring(jsonStart, jsonEnd + 1))
-                name = obj.optString("name", fallbackName).trim().ifBlank { fallbackName }
+            val s = cleaned.indexOf('{')
+            val e = cleaned.lastIndexOf('}')
+            if (s >= 0 && e > s) {
+                val obj = JSONObject(cleaned.substring(s, e + 1))
+                name = obj.optString("name", preferredName).trim().ifBlank { preferredName }
                 summary = obj.optString("summary", summary).trim().ifBlank { summary }
                 val arr = obj.optJSONArray("files")
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
-                        val fObj = arr.optJSONObject(i) ?: continue
-                        val path = fObj.optString("path", "").trim()
-                        val content = fObj.optString("content", "")
-                        if (path.isNotEmpty()) {
-                            files.add(GeneratedFile(path = path, content = content))
-                        }
+                        val f = arr.optJSONObject(i) ?: continue
+                        val p = normalizePath(f.optString("path", ""))
+                        val c = f.optString("content", "")
+                        if (p.isNotEmpty() && c.isNotBlank()) files[p] = GeneratedFile(p, c)
                     }
                 }
             }
@@ -620,18 +970,29 @@ object GeminiClient {
         }
 
         if (files.isEmpty()) {
-            val ext = when (config.mode) {
-                BuildMode.SCRIPT -> "sh"
-                BuildMode.PLUGIN, BuildMode.MOD -> "java"
-                BuildMode.APP -> "kt"
-                BuildMode.LAUNCHER -> "kt"
+            val fenceRegex = Regex("```([a-zA-Z0-9_-]*)\\s*\\n([\\s\\S]*?)```")
+            var idx = 1
+            for (m in fenceRegex.findAll(rawText)) {
+                val lang = m.groupValues[1].lowercase(Locale.US)
+                val body = m.groupValues[2].trim()
+                if (body.isBlank()) continue
+                val ext = when (lang) {
+                    "java" -> "java"
+                    "kt", "kotlin" -> "kt"
+                    "xml" -> "xml"
+                    "yml", "yaml" -> "yml"
+                    "sh" -> "sh"
+                    "json" -> "json"
+                    else -> "txt"
+                }
+                val p = "module_$idx.$ext"
+                files[p] = GeneratedFile(p, body)
+                idx++
             }
-            files.add(
-                GeneratedFile(
-                    path = "README_OUTPUT.$ext",
-                    content = rawText.trim()
-                )
-            )
+        }
+
+        if (files.isEmpty()) {
+            files["README_OUTPUT.txt"] = GeneratedFile("README_OUTPUT.txt", rawText.trim())
         }
 
         return SavedProject(
@@ -641,15 +1002,17 @@ object GeminiClient {
             modelUsed = modelUsed,
             createdAt = currentTimestamp(),
             prompt = config.prompt.trim(),
-            files = files
+            files = files.values.toList()
         )
     }
+
+    private fun normalizePath(raw: String): String = raw.trim().replace('\\', '/').trimStart('/')
 
     private fun stripCodeFences(text: String): String {
         val trimmed = text.trim()
         if (trimmed.startsWith("```")) {
-            val firstNewline = trimmed.indexOf('\n')
-            val withoutOpen = if (firstNewline >= 0) trimmed.substring(firstNewline + 1) else trimmed
+            val nl = trimmed.indexOf('\n')
+            val withoutOpen = if (nl >= 0) trimmed.substring(nl + 1) else trimmed
             return withoutOpen.removeSuffix("```").trim()
         }
         return trimmed
@@ -660,12 +1023,11 @@ object GeminiClient {
             val root = JSONObject(body)
             val candidates = root.optJSONArray("candidates") ?: return ""
             if (candidates.length() == 0) return ""
-            val content = candidates.optJSONObject(0)?.optJSONObject("content") ?: return ""
-            val parts = content.optJSONArray("parts") ?: return ""
+            val parts = candidates.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts") ?: return ""
             buildString {
                 for (i in 0 until parts.length()) {
-                    val partText = parts.optJSONObject(i)?.optString("text", "").orEmpty()
-                    if (partText.isNotEmpty()) append(partText)
+                    val t = parts.optJSONObject(i)?.optString("text", "").orEmpty()
+                    if (t.isNotEmpty()) append(t)
                 }
             }
         } catch (_: Throwable) {
@@ -677,8 +1039,7 @@ object GeminiClient {
         if (body.isBlank()) return "Unknown error"
         return try {
             val root = JSONObject(body)
-            root.optJSONObject("error")?.optString("message", "")
-                ?.takeIf { it.isNotBlank() }
+            root.optJSONObject("error")?.optString("message", "")?.takeIf { it.isNotBlank() }
                 ?: root.optString("message", body.take(240))
         } catch (_: Throwable) {
             body.take(240).replace('\n', ' ').trim()
@@ -695,14 +1056,9 @@ object GeminiClient {
     }
 
     private fun sanitizeRepoName(raw: String): String {
-        val cleaned = raw.trim()
-            .lowercase(Locale.US)
-            .replace(Regex("[^a-z0-9._-]+"), "-")
-            .trim('-')
+        val cleaned = raw.trim().lowercase(Locale.US).replace(Regex("[^a-z0-9._-]+"), "-").trim('-')
         return cleaned.ifBlank { "minx-ai-project" }
     }
 
-    private fun currentTimestamp(): String {
-        return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
-    }
+    private fun currentTimestamp(): String = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
 }
