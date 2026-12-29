@@ -2,12 +2,16 @@ package com.minxaistudio.app
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.Log
 import android.view.ViewGroup
 import android.widget.LinearLayout
@@ -53,6 +57,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
@@ -60,13 +65,18 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -77,6 +87,8 @@ import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -109,6 +121,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -243,29 +261,29 @@ private fun MinxStudioRoot(storage: StudioStorage) {
             LogEntry(
                 timestamp = GeminiClient.nowTimestamp(),
                 level = LogLevel.INFO,
-                message = "Minx AI Studio initialized safely (crash-guard active)."
-            ),
-            LogEntry(
-                timestamp = GeminiClient.nowTimestamp(),
-                level = LogLevel.MODEL,
-                message = "Default model: ${settings.defaultModel} | Smart Fallback: ${if (settings.smartFallbackEnabled) "ON" else "OFF"} | Timeout: ${settings.requestTimeoutMinutes}m"
+                message = "Minx AI Studio ready. Key-driven models: ${settings.effectiveModels.size} active."
             )
         )
     }
+    val attemptItems = remember { mutableStateListOf<AttemptTrackerItem>() }
 
     var activeTab by remember { mutableStateOf(NavTab.BUILD) }
     var showSplash by remember { mutableStateOf(true) }
     var buildConfig by remember { mutableStateOf(BuildConfigState()) }
     var isBuilding by remember { mutableStateOf(false) }
+    var lastRunSucceeded by remember { mutableStateOf(false) }
+    var lastBuiltProject by remember { mutableStateOf<SavedProject?>(null) }
     var activeModelInRun by remember { mutableStateOf(settings.defaultModel) }
     var lastBannerMessage by remember { mutableStateOf<String?>(null) }
     var selectedProjectForView by remember { mutableStateOf<SavedProject?>(null) }
+    var errorLogDialogProject by remember { mutableStateOf<SavedProject?>(null) }
+    var errorLogText by remember { mutableStateOf("") }
     var isPushingGitHub by remember { mutableStateOf(false) }
 
     LaunchedEffect(showSplash) {
         if (showSplash) {
             try {
-                delay(1500L)
+                delay(1400L)
             } catch (_: Throwable) {
             }
             showSplash = false
@@ -281,7 +299,7 @@ private fun MinxStudioRoot(storage: StudioStorage) {
                     message = message
                 )
             )
-            if (logs.size > 250) {
+            if (logs.size > 300) {
                 logs.removeAt(0)
             }
         } catch (_: Throwable) {
@@ -293,9 +311,37 @@ private fun MinxStudioRoot(storage: StudioStorage) {
         storage.saveSettings(updated)
     }
 
-    fun addProject(project: SavedProject) {
-        projects.add(0, project)
+    fun upsertProject(project: SavedProject) {
+        val existingIdx = projects.indexOfFirst { it.id == project.id }
+        if (existingIdx >= 0) {
+            val prev = projects[existingIdx]
+            projects[existingIdx] = project.copy(repoUrl = project.repoUrl.ifBlank { prev.repoUrl })
+        } else {
+            projects.add(0, project)
+        }
         storage.saveProjects(projects.toList())
+    }
+
+    fun openGitHubRepo(project: SavedProject?) {
+        val user = settings.githubUsername.trim().ifBlank { settings.githubOwnerHint.trim() }
+        val targetUrl = when {
+            project != null && project.repoUrl.isNotBlank() -> project.repoUrl
+            user.isNotBlank() -> {
+                val repoName = (project?.name ?: buildConfig.projectName)
+                    .trim()
+                    .lowercase()
+                    .replace(Regex("[^a-z0-9._-]+"), "-")
+                    .trim('-')
+                    .ifBlank { "minx-ai-project" }
+                "https://github.com/$user/$repoName"
+            }
+            else -> "https://github.com"
+        }
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
+        } catch (_: Throwable) {
+            safeToast(context, "Cannot open browser")
+        }
     }
 
     val colorScheme = remember(settings.accentHex, settings.secondaryHex, settings.liquidButtonHex) {
@@ -324,15 +370,19 @@ private fun MinxStudioRoot(storage: StudioStorage) {
                     isBuilding = isBuilding,
                     onModelSelected = { newModel ->
                         updateSettings(settings.copy(defaultModel = newModel))
-                        appendLog(LogLevel.MODEL, "Default model changed to $newModel")
+                        appendLog(LogLevel.MODEL, "Default model set to $newModel")
                         safeToast(context, "Model: $newModel")
+                    },
+                    onToggleFallback = { enabled ->
+                        updateSettings(settings.copy(smartFallbackEnabled = enabled))
+                        appendLog(LogLevel.INFO, "Auto-Fallback ${if (enabled) "ON" else "OFF"}")
                     }
                 )
 
                 Box(modifier = Modifier.weight(1f)) {
                     Crossfade(
                         targetState = activeTab,
-                        animationSpec = tween(220),
+                        animationSpec = tween(200),
                         label = "tab_crossfade"
                     ) { tab ->
                         when (tab) {
@@ -344,144 +394,218 @@ private fun MinxStudioRoot(storage: StudioStorage) {
                                 statusBanner = lastBannerMessage,
                                 onDismissBanner = { lastBannerMessage = null },
                                 onConfigChange = { buildConfig = it },
+                                onClearEditing = { buildConfig = buildConfig.copy(editingProjectId = null) },
                                 onStartBuild = {
                                     if (isBuilding) return@BuildTab
-                                    if (settings.geminiApiKey.isBlank()) {
-                                        lastBannerMessage = "Add your Gemini API key in Settings to generate with AI, or tap Load Demo."
-                                        appendLog(LogLevel.WARN, "Build skipped: Gemini API key not configured.")
-                                        safeToast(context, "Add Gemini API key in Settings")
+                                    if (settings.activeKeys.isEmpty()) {
+                                        lastBannerMessage = "Add at least one API key in Settings first."
+                                        appendLog(LogLevel.WARN, "Build blocked: no API key.")
+                                        safeToast(context, "Add API key in Settings")
                                         return@BuildTab
                                     }
+                                    if (settings.effectiveModels.isEmpty()) {
+                                        lastBannerMessage = "No models synced yet. Save API key in Settings to fetch models."
+                                        appendLog(LogLevel.WARN, "Build blocked: 0 models available.")
+                                        safeToast(context, "Save key in Settings to sync models")
+                                        return@BuildTab
+                                    }
+
                                     isBuilding = true
+                                    lastRunSucceeded = false
                                     activeModelInRun = settings.defaultModel
                                     lastBannerMessage = null
+                                    attemptItems.clear()
+                                    activeTab = NavTab.LIVE
+
                                     scope.launch {
                                         try {
                                             val outcome = GeminiClient.generateProject(
                                                 config = buildConfig,
                                                 settings = settings,
-                                                onLog = { lvl, msg ->
-                                                    scope.launch { appendLog(lvl, msg) }
-                                                },
-                                                onModelChanged = { m ->
-                                                    scope.launch { activeModelInRun = m }
+                                                onLog = { lvl, msg -> scope.launch { appendLog(lvl, msg) } },
+                                                onModelChanged = { m -> scope.launch { activeModelInRun = m } },
+                                                onAttemptsUpdated = { list ->
+                                                    scope.launch {
+                                                        attemptItems.clear()
+                                                        attemptItems.addAll(list)
+                                                    }
                                                 }
                                             )
                                             if (outcome.success && outcome.project != null) {
-                                                addProject(outcome.project)
-                                                lastBannerMessage = "Built '${outcome.project.name}' via ${outcome.modelUsed}! Saved in Projects."
-                                                safeToast(context, "Built via ${outcome.modelUsed}")
+                                                upsertProject(outcome.project)
+                                                lastBuiltProject = outcome.project
+                                                lastRunSucceeded = true
+                                                buildConfig = buildConfig.copy(editingProjectId = outcome.project.id)
+                                                lastBannerMessage = "Saved '${outcome.project.name}' (${outcome.project.files.size} files) via ${outcome.modelUsed}."
+                                                safeToast(context, "Build SUCCESS (${outcome.project.files.size} files)")
                                             } else {
-                                                lastBannerMessage = "Build failed: ${outcome.errorMessage}"
-                                                safeToast(context, "Build failed — check Live tab")
+                                                lastRunSucceeded = false
+                                                val targetId = buildConfig.editingProjectId
+                                                if (targetId != null) {
+                                                    val idx = projects.indexOfFirst { it.id == targetId }
+                                                    if (idx >= 0) {
+                                                        projects[idx] = projects[idx].copy(lastBuildError = outcome.errorMessage)
+                                                        storage.saveProjects(projects.toList())
+                                                    }
+                                                }
+                                                lastBannerMessage = "Build FAIL: ${outcome.errorMessage}"
+                                                safeToast(context, "Build FAILED")
                                             }
                                         } catch (t: Throwable) {
                                             val msg = t.message ?: t.javaClass.simpleName
-                                            appendLog(LogLevel.ERROR, "Unexpected build error: $msg")
-                                            lastBannerMessage = "Error: $msg"
+                                            lastRunSucceeded = false
+                                            appendLog(LogLevel.ERROR, "FAIL: $msg")
+                                            lastBannerMessage = "Build FAIL: $msg"
                                         } finally {
                                             isBuilding = false
                                         }
                                     }
                                 },
                                 onLoadDemo = {
-                                    try {
-                                        val demo = GeminiClient.createDemoProject(buildConfig)
-                                        addProject(demo)
-                                        appendLog(LogLevel.SUCCESS, "Created demo project '${demo.name}' (${demo.files.size} files).")
-                                        lastBannerMessage = "Demo '${demo.name}' saved in Projects!"
-                                        safeToast(context, "Demo saved to Projects")
-                                    } catch (t: Throwable) {
-                                        appendLog(LogLevel.ERROR, "Demo creation failed: ${t.message}")
-                                    }
+                                    val demo = GeminiClient.createDemoProject(buildConfig)
+                                    upsertProject(demo)
+                                    lastBuiltProject = demo
+                                    appendLog(LogLevel.SUCCESS, "Loaded demo '${demo.name}'.")
+                                    lastBannerMessage = "Demo '${demo.name}' saved in Projects."
                                 },
                                 onToggleFallback = { enabled ->
                                     updateSettings(settings.copy(smartFallbackEnabled = enabled))
-                                    appendLog(LogLevel.INFO, "Smart Fallback set to ${if (enabled) "ON" else "OFF"}")
                                 },
                                 onOpenSettings = { activeTab = NavTab.SETTINGS },
                                 onOpenLive = { activeTab = NavTab.LIVE },
                                 onOpenProjects = { activeTab = NavTab.PROJECTS }
                             )
+
                             NavTab.PROJECTS -> ProjectsTab(
                                 projects = projects,
                                 settings = settings,
                                 onOpenProject = { selectedProjectForView = it },
+                                onUpdateProject = { target ->
+                                    buildConfig = buildConfig.copy(
+                                        mode = target.mode,
+                                        projectName = target.name,
+                                        prompt = target.prompt,
+                                        editingProjectId = target.id
+                                    )
+                                    activeTab = NavTab.BUILD
+                                    safeToast(context, "Updating ${target.name}")
+                                },
+                                onDownloadZip = { target ->
+                                    val savedPath = exportProjectZipToDownloads(context, target)
+                                    if (savedPath != null) {
+                                        appendLog(LogLevel.SUCCESS, "ZIP exported: $savedPath")
+                                        safeToast(context, "ZIP saved: $savedPath")
+                                    } else {
+                                        appendLog(LogLevel.ERROR, "ZIP export failed for ${target.name}")
+                                        safeToast(context, "ZIP export failed")
+                                    }
+                                },
+                                onFetchErrorLog = { target ->
+                                    errorLogDialogProject = target
+                                    errorLogText = target.lastBuildError.ifBlank { "Fetching GitHub Actions error log..." }
+                                    scope.launch {
+                                        val res = GeminiClient.fetchLatestGitHubErrorLog(
+                                            project = target,
+                                            token = settings.githubPat,
+                                            usernameHint = settings.githubUsername
+                                        )
+                                        errorLogText = res.detail.ifBlank { res.message }
+                                    }
+                                },
+                                onOpenRepo = { target -> openGitHubRepo(target) },
                                 onDeleteProject = { target ->
                                     projects.removeAll { it.id == target.id }
                                     storage.saveProjects(projects.toList())
                                     appendLog(LogLevel.INFO, "Deleted project '${target.name}'.")
-                                    safeToast(context, "Deleted ${target.name}")
                                 },
                                 onLoadDemo = {
                                     val demo = GeminiClient.createDemoProject(buildConfig)
-                                    addProject(demo)
-                                    appendLog(LogLevel.SUCCESS, "Loaded sample project '${demo.name}'.")
+                                    upsertProject(demo)
                                 }
                             )
+
                             NavTab.LIVE -> LiveTab(
                                 logs = logs,
+                                attempts = attemptItems,
                                 settings = settings,
                                 isBuilding = isBuilding,
+                                lastRunSucceeded = lastRunSucceeded,
+                                lastBuiltProject = lastBuiltProject,
                                 activeModel = if (isBuilding) activeModelInRun else settings.defaultModel,
-                                onClearLogs = {
+                                onResetLive = {
                                     logs.clear()
-                                    appendLog(LogLevel.INFO, "Console cleared.")
+                                    attemptItems.clear()
+                                    lastRunSucceeded = false
                                 },
-                                onCopyAll = {
-                                    val text = logs.joinToString("\n") { "[${it.timestamp}] [${it.level.name}] ${it.message}" }
-                                    safeCopyText(context, "Minx AI Studio Logs", text)
-                                }
+                                onDownloadZip = { proj ->
+                                    val saved = exportProjectZipToDownloads(context, proj)
+                                    if (saved != null) {
+                                        appendLog(LogLevel.SUCCESS, "ZIP downloaded: $saved")
+                                        safeToast(context, "ZIP saved: $saved")
+                                    } else {
+                                        safeToast(context, "ZIP export failed")
+                                    }
+                                },
+                                onOpenRepo = { openGitHubRepo(lastBuiltProject) }
                             )
+
                             NavTab.SETTINGS -> SettingsTab(
                                 settings = settings,
+                                onSaveAllAndSync = { newSettings ->
+                                    updateSettings(newSettings)
+                                    if (newSettings.activeKeys.isEmpty()) {
+                                        updateSettings(
+                                            newSettings.copy(
+                                                discoveredModels = emptyList(),
+                                                modelOrder = emptyList(),
+                                                defaultModel = ""
+                                            )
+                                        )
+                                        appendLog(LogLevel.WARN, "No API keys saved. Models cleared.")
+                                        safeToast(context, "Saved (0 keys, 0 models)")
+                                        return@SettingsTab
+                                    }
+                                    scope.launch {
+                                        val res = GeminiClient.discoverModelsForKeys(
+                                            keys = newSettings.activeKeys,
+                                            onLog = { lvl, msg -> scope.launch { appendLog(lvl, msg) } }
+                                        )
+                                        if (res.success) {
+                                            val ordered = GeminiModels.buildOrderedList(
+                                                discoveredModels = res.models,
+                                                customOrder = newSettings.modelOrder,
+                                                deletedModels = newSettings.deletedModels
+                                            )
+                                            val nextDefault = if (newSettings.defaultModel in ordered) {
+                                                newSettings.defaultModel
+                                            } else {
+                                                ordered.firstOrNull().orEmpty()
+                                            }
+                                            updateSettings(
+                                                newSettings.copy(
+                                                    discoveredModels = res.models,
+                                                    modelOrder = ordered,
+                                                    defaultModel = nextDefault
+                                                )
+                                            )
+                                            activeModelInRun = nextDefault
+                                            appendLog(LogLevel.SUCCESS, "Synced ${ordered.size} models. Active #1: $nextDefault")
+                                            safeToast(context, "Saved & synced ${ordered.size} models")
+                                        } else {
+                                            safeToast(context, res.message)
+                                        }
+                                    }
+                                },
                                 onUpdateSettings = { updated -> updateSettings(updated) },
-                                onTestGemini = {
-                                    scope.launch {
-                                        val res = GeminiClient.testGeminiKey(
-                                            settings = settings,
-                                            onLog = { lvl, msg -> scope.launch { appendLog(lvl, msg) } }
-                                        )
-                                        safeToast(context, res.message)
-                                    }
-                                },
-                                onDiscoverModels = {
-                                    scope.launch {
-                                        val res = GeminiClient.fetchAvailableModels(
-                                            apiKey = settings.geminiApiKey,
-                                            onLog = { lvl, msg -> scope.launch { appendLog(lvl, msg) } }
-                                        )
-                                        if (res.success && res.models.isNotEmpty()) {
-                                            val ordered = GeminiModels.buildOrderedList(settings.extraModels + res.models)
-                                            val extraOnly = ordered.filter { it !in GeminiModels.PRIORITY_MODELS }
-                                            updateSettings(settings.copy(extraModels = extraOnly))
-                                        }
-                                        safeToast(context, res.message)
-                                    }
-                                },
-                                onVerifyGitHub = {
-                                    scope.launch {
-                                        val res = GeminiClient.verifyGitHubToken(
-                                            pat = settings.githubPat,
-                                            onLog = { lvl, msg -> scope.launch { appendLog(lvl, msg) } }
-                                        )
-                                        if (res.success && res.detail.isNotBlank()) {
-                                            updateSettings(settings.copy(githubOwnerHint = res.detail))
-                                        }
-                                        safeToast(context, res.message)
-                                    }
-                                },
                                 onReplaySplash = { showSplash = true },
                                 onResetTheme = {
-                                    val reset = storage.resetThemeOnly(settings)
-                                    settings = reset
-                                    safeToast(context, "Theme reset to Cyber Void")
+                                    settings = storage.resetThemeOnly(settings)
+                                    safeToast(context, "Theme reset")
                                 },
                                 onClearProjects = {
                                     projects.clear()
                                     storage.saveProjects(emptyList())
-                                    appendLog(LogLevel.WARN, "All saved projects cleared.")
-                                    safeToast(context, "Projects cleared")
+                                    appendLog(LogLevel.WARN, "Cleared all projects.")
                                 },
                                 onLog = { lvl, msg -> appendLog(lvl, msg) }
                             )
@@ -497,6 +621,79 @@ private fun MinxStudioRoot(storage: StudioStorage) {
                 )
             }
 
+            errorLogDialogProject?.let { errProj ->
+                Dialog(
+                    onDismissRequest = { errorLogDialogProject = null },
+                    properties = DialogProperties(usePlatformDefaultWidth = false)
+                ) {
+                    GlassCard(
+                        settings = settings,
+                        modifier = Modifier
+                            .fillMaxWidth(0.94f)
+                            .height(500.dp),
+                        contentPadding = 14.dp
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "GitHub Error Log — ${errProj.name}",
+                                color = GlassTextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = { errorLogDialogProject = null }) {
+                                Icon(Icons.Default.Close, contentDescription = "Close", tint = GlassTextSecondary)
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFF060A15))
+                                .padding(10.dp)
+                        ) {
+                            SelectionContainer {
+                                Text(
+                                    text = errorLogText,
+                                    color = Color(0xFFFCA5A5),
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(rememberScrollState())
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GlassPillChip(
+                                label = "Copy Error Log",
+                                selected = true,
+                                settings = settings,
+                                onClick = { safeCopyText(context, "GitHub Error Log", errorLogText) }
+                            )
+                            GlassPillChip(
+                                label = "Update in Build",
+                                selected = false,
+                                settings = settings,
+                                onClick = {
+                                    buildConfig = buildConfig.copy(
+                                        mode = errProj.mode,
+                                        projectName = errProj.name,
+                                        prompt = "${errProj.prompt}\n\nFix this GitHub Actions error:\n$errorLogText".trim(),
+                                        editingProjectId = errProj.id
+                                    )
+                                    errorLogDialogProject = null
+                                    activeTab = NavTab.BUILD
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
             selectedProjectForView?.let { proj ->
                 ProjectViewerDialog(
                     project = proj,
@@ -507,9 +704,9 @@ private fun MinxStudioRoot(storage: StudioStorage) {
                         val combined = proj.files.joinToString("\n\n") { "// === ${it.path} ===\n${it.content}" }
                         safeCopyText(context, proj.name, combined)
                     },
-                    onShare = {
-                        val combined = proj.files.joinToString("\n\n") { "// === ${it.path} ===\n${it.content}" }
-                        safeShareText(context, proj.name, combined)
+                    onDownloadZip = {
+                        val saved = exportProjectZipToDownloads(context, proj)
+                        safeToast(context, if (saved != null) "ZIP saved: $saved" else "ZIP export failed")
                     },
                     onPushGitHub = {
                         if (isPushingGitHub) return@ProjectViewerDialog
@@ -523,14 +720,15 @@ private fun MinxStudioRoot(storage: StudioStorage) {
                         scope.launch {
                             try {
                                 val res = GeminiClient.pushProjectToGitHub(
-                                    pat = settings.githubPat,
                                     project = proj,
+                                    token = settings.githubPat,
+                                    usernameHint = settings.githubUsername,
                                     onLog = { lvl, msg -> scope.launch { appendLog(lvl, msg) } }
                                 )
+                                if (res.success && res.repoUrl.isNotBlank()) {
+                                    upsertProject(proj.copy(repoUrl = res.repoUrl))
+                                }
                                 safeToast(context, res.message)
-                            } catch (t: Throwable) {
-                                appendLog(LogLevel.ERROR, "GitHub push failed: ${t.message}")
-                                safeToast(context, "Push failed")
                             } finally {
                                 isPushingGitHub = false
                             }
@@ -553,20 +751,19 @@ private fun StudioTopHeader(
     settings: StudioSettingsState,
     activeModel: String,
     isBuilding: Boolean,
-    onModelSelected: (String) -> Unit
+    onModelSelected: (String) -> Unit,
+    onToggleFallback: (Boolean) -> Unit
 ) {
     var showModelPicker by remember { mutableStateOf(false) }
-    val allModels = remember(settings.extraModels) {
-        GeminiModels.buildOrderedList(settings.extraModels)
-    }
+    val models = settings.effectiveModels
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        MinxLogoEmblem(settings = settings, size = 38.dp)
+        MinxLogoEmblem(settings = settings, size = 36.dp)
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -583,18 +780,15 @@ private fun StudioTopHeader(
                         .background(
                             when {
                                 isBuilding -> Color(0xFF38BDF8)
-                                settings.geminiApiKey.isNotBlank() -> Color(0xFF10B981)
+                                models.isNotEmpty() -> Color(0xFF10B981)
                                 else -> Color(0xFFF59E0B)
                             }
                         )
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = when {
-                        isBuilding -> "Generating..."
-                        settings.smartFallbackEnabled -> "Auto-Fallback ON • ${settings.requestTimeoutMinutes}m"
-                        else -> "Single Model • ${settings.requestTimeoutMinutes}m"
-                    },
+                    text = if (models.isEmpty()) "No Keys / 0 Models"
+                    else "Fallback ${if (settings.smartFallbackEnabled) "ON" else "OFF"} • ${settings.maxAttempts} att • ${settings.requestTimeoutMinutes}m",
                     color = GlassTextSecondary,
                     fontSize = 11.sp,
                     maxLines = 1,
@@ -603,25 +797,28 @@ private fun StudioTopHeader(
             }
         }
 
+        GlassPillChip(
+            label = if (settings.smartFallbackEnabled) "FB:ON" else "FB:OFF",
+            selected = settings.smartFallbackEnabled,
+            settings = settings,
+            onClick = { onToggleFallback(!settings.smartFallbackEnabled) }
+        )
+        Spacer(Modifier.width(6.dp))
+
         val pillShape = RoundedCornerShape(20.dp)
         Row(
             modifier = Modifier
                 .clip(pillShape)
                 .background(settings.accentColor.copy(alpha = 0.14f))
                 .border(1.dp, settings.accentColor.copy(alpha = 0.50f), pillShape)
-                .clickable { showModelPicker = true }
-                .padding(horizontal = 11.dp, vertical = 6.dp),
+                .clickable { if (models.isNotEmpty()) showModelPicker = true }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                imageVector = Icons.Default.AutoAwesome,
-                contentDescription = "Model",
-                tint = settings.accentColor,
-                modifier = Modifier.size(14.dp)
-            )
-            Spacer(Modifier.width(5.dp))
+            Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = settings.accentColor, modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(4.dp))
             Text(
-                text = activeModel.removePrefix("gemini-").take(14),
+                text = if (activeModel.isBlank()) "None" else activeModel.removePrefix("gemini-").take(12),
                 color = GlassTextPrimary,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -630,65 +827,19 @@ private fun StudioTopHeader(
         }
     }
 
-    if (showModelPicker) {
-        Dialog(
-            onDismissRequest = { showModelPicker = false },
-            properties = DialogProperties(usePlatformDefaultWidth = false)
-        ) {
-            GlassCard(
-                settings = settings,
-                modifier = Modifier.fillMaxWidth(0.92f),
-                contentPadding = 16.dp
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        Icons.Default.SwapHoriz,
-                        contentDescription = null,
-                        tint = settings.accentColor,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Select Gemini Model",
-                        color = GlassTextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(onClick = { showModelPicker = false }, modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Default.Close, contentDescription = "Close", tint = GlassTextSecondary)
-                    }
-                }
-                Text(
-                    text = "Priority order locked (#1 default -> auto-fallback on 429/503/timeout).",
-                    color = GlassTextSecondary,
-                    fontSize = 11.sp
-                )
+    if (showModelPicker && models.isNotEmpty()) {
+        Dialog(onDismissRequest = { showModelPicker = false }) {
+            GlassCard(settings = settings, modifier = Modifier.fillMaxWidth(0.92f), contentPadding = 16.dp) {
+                Text("Select Active Model", color = GlassTextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(10.dp))
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(340.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    items(allModels) { model ->
-                        val selected = model == settings.defaultModel
-                        val rShape = RoundedCornerShape(12.dp)
+                LazyColumn(modifier = Modifier.height(320.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(models) { model ->
+                        val selected = model.equals(settings.defaultModel, ignoreCase = true)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(rShape)
-                                .background(
-                                    if (selected) settings.accentColor.copy(alpha = 0.22f)
-                                    else Color.White.copy(alpha = 0.04f)
-                                )
-                                .border(
-                                    BorderStroke(
-                                        1.dp,
-                                        if (selected) settings.accentColor else Color.White.copy(alpha = 0.10f)
-                                    ),
-                                    rShape
-                                )
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (selected) settings.accentColor.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.04f))
                                 .clickable {
                                     onModelSelected(model)
                                     showModelPicker = false
@@ -696,21 +847,8 @@ private fun StudioTopHeader(
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = GeminiModels.displayLabel(model),
-                                color = if (selected) GlassTextPrimary else GlassTextSecondary,
-                                fontSize = 13.sp,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (selected) {
-                                Icon(
-                                    Icons.Default.CheckCircle,
-                                    contentDescription = "Selected",
-                                    tint = settings.accentColor,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
+                            Text(model, color = GlassTextPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                            if (selected) Icon(Icons.Default.CheckCircle, contentDescription = null, tint = settings.accentColor, modifier = Modifier.size(18.dp))
                         }
                     }
                 }
@@ -728,6 +866,7 @@ private fun BuildTab(
     statusBanner: String?,
     onDismissBanner: () -> Unit,
     onConfigChange: (BuildConfigState) -> Unit,
+    onClearEditing: () -> Unit,
     onStartBuild: () -> Unit,
     onLoadDemo: () -> Unit,
     onToggleFallback: (Boolean) -> Unit,
@@ -735,61 +874,63 @@ private fun BuildTab(
     onOpenLive: () -> Unit,
     onOpenProjects: () -> Unit
 ) {
-    val scrollState = rememberScrollState()
-
+    val models = settings.effectiveModels
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(scrollState)
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        AnimatedVisibility(
-            visible = !statusBanner.isNullOrBlank(),
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut() + shrinkVertically()
-        ) {
-            GlassCard(settings = settings, contentPadding = 12.dp) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        Icons.Default.Info,
-                        contentDescription = null,
-                        tint = settings.accentColor,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
+        GlassCard(settings = settings, contentPadding = 12.dp) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = statusBanner.orEmpty(),
+                        text = if (config.editingProjectId != null) "Update Mode: ${config.projectName}" else "Synced Model Chain (${models.size})",
                         color = GlassTextPrimary,
                         fontSize = 12.sp,
-                        modifier = Modifier.weight(1f)
+                        fontWeight = FontWeight.Bold
                     )
+                    Text(
+                        text = if (models.isEmpty()) "No models synced. Add API key & tap Save in Settings."
+                        else models.take(4).joinToString(" -> "),
+                        color = settings.accentColor,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (config.editingProjectId != null) {
+                    GlassPillChip("New", false, settings, onClearEditing)
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = !statusBanner.isNullOrBlank()) {
+            GlassCard(settings = settings, contentPadding = 12.dp) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Info, contentDescription = null, tint = settings.accentColor, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(statusBanner.orEmpty(), color = GlassTextPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f))
                     IconButton(onClick = onDismissBanner, modifier = Modifier.size(24.dp)) {
-                        Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = GlassTextSecondary, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.Close, contentDescription = null, tint = GlassTextSecondary, modifier = Modifier.size(16.dp))
                     }
                 }
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (settings.geminiApiKey.isBlank()) {
-                        GlassPillChip("Open Settings", true, settings, onOpenSettings)
-                    }
+                    if (models.isEmpty()) GlassPillChip("Settings", true, settings, onOpenSettings)
                     GlassPillChip("Projects", false, settings, onOpenProjects)
-                    GlassPillChip("Live Logs", false, settings, onOpenLive)
+                    GlassPillChip("Live", false, settings, onOpenLive)
                 }
             }
         }
 
         GlassCard(settings = settings) {
-            GlassSectionHeader(
-                title = "Build Mode",
-                subtitle = config.mode.subtitle,
-                settings = settings
-            )
-            Spacer(Modifier.height(12.dp))
+            GlassSectionHeader("Build Mode", config.mode.subtitle, settings)
+            Spacer(Modifier.height(10.dp))
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 BuildMode.entries.forEach { mode ->
@@ -801,221 +942,20 @@ private fun BuildTab(
                         BuildMode.SCRIPT -> Icons.Default.Terminal
                         BuildMode.LAUNCHER -> Icons.Default.RocketLaunch
                     }
-                    val shape = RoundedCornerShape(14.dp)
                     Row(
                         modifier = Modifier
-                            .clip(shape)
+                            .clip(RoundedCornerShape(14.dp))
                             .background(
-                                if (selected) Brush.horizontalGradient(
-                                    listOf(settings.liquidButtonColor, settings.accentColor)
-                                )
-                                else Brush.horizontalGradient(
-                                    listOf(Color.White.copy(alpha = 0.06f), Color.White.copy(alpha = 0.04f))
-                                )
-                            )
-                            .border(
-                                width = if (selected) 1.2.dp else 0.8.dp,
-                                color = if (selected) Color.White.copy(alpha = 0.4f) else Color.White.copy(alpha = 0.14f),
-                                shape = shape
+                                if (selected) Brush.horizontalGradient(listOf(settings.liquidButtonColor, settings.accentColor))
+                                else Brush.horizontalGradient(listOf(Color.White.copy(alpha = 0.06f), Color.White.copy(alpha = 0.04f)))
                             )
                             .clickable { onConfigChange(config.copy(mode = mode)) }
                             .padding(horizontal = 13.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = mode.shortLabel,
-                            tint = if (selected) Color.White else GlassTextSecondary,
-                            modifier = Modifier.size(16.dp)
-                        )
+                        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = mode.shortLabel,
-                            color = if (selected) Color.White else GlassTextSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                        )
-                    }
-                }
-            }
-        }
-
-        GlassCard(settings = settings) {
-            GlassSectionHeader(
-                title = "${config.mode.title} Options",
-                subtitle = config.summaryLine(),
-                settings = settings
-            )
-            Spacer(Modifier.height(12.dp))
-
-            Crossfade(targetState = config.mode, animationSpec = tween(220), label = "mode_opts") { mode ->
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    when (mode) {
-                        BuildMode.PLUGIN -> {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("Platform Selector", color = GlassTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                                ScrollableChipRow(
-                                    items = StudioOptions.PLUGIN_PLATFORMS,
-                                    selected = config.pluginPlatform,
-                                    settings = settings,
-                                    labelFor = { if (it == "All-in-One") "All-in-One (Paper/Spigot/Purpur/Bukkit/Velocity)" else it },
-                                    onSelect = { onConfigChange(config.copy(pluginPlatform = it)) }
-                                )
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Box(modifier = Modifier.weight(1.3f)) {
-                                    GlassSelectorField(
-                                        label = "Minecraft Version",
-                                        selectedValue = config.pluginVersion,
-                                        options = StudioOptions.MINECRAFT_VERSIONS,
-                                        settings = settings,
-                                        onSelect = { onConfigChange(config.copy(pluginVersion = it)) }
-                                    )
-                                }
-                                Box(modifier = Modifier.weight(0.9f)) {
-                                    GlassSelectorField(
-                                        label = "Java Version",
-                                        selectedValue = config.pluginJava,
-                                        options = StudioOptions.JAVA_VERSIONS,
-                                        settings = settings,
-                                        onSelect = { onConfigChange(config.copy(pluginJava = it)) }
-                                    )
-                                }
-                            }
-                            ToggleRow(
-                                title = "Old Version Support (Legacy / ViaVersion-friendly)",
-                                subtitle = "Generates multi-version safe API calls and compatibility shims",
-                                checked = config.legacySupport,
-                                settings = settings,
-                                onCheckedChange = { onConfigChange(config.copy(legacySupport = it)) }
-                            )
-                        }
-
-                        BuildMode.MOD -> {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("Mod Loader", color = GlassTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                                ScrollableChipRow(
-                                    items = StudioOptions.MOD_LOADERS,
-                                    selected = config.modLoader,
-                                    settings = settings,
-                                    onSelect = { onConfigChange(config.copy(modLoader = it)) }
-                                )
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Box(modifier = Modifier.weight(1.3f)) {
-                                    GlassSelectorField(
-                                        label = "Minecraft Version",
-                                        selectedValue = config.modVersion,
-                                        options = StudioOptions.MINECRAFT_VERSIONS,
-                                        settings = settings,
-                                        onSelect = { onConfigChange(config.copy(modVersion = it)) }
-                                    )
-                                }
-                                Box(modifier = Modifier.weight(0.9f)) {
-                                    GlassSelectorField(
-                                        label = "Java Version",
-                                        selectedValue = config.modJava,
-                                        options = StudioOptions.JAVA_VERSIONS,
-                                        settings = settings,
-                                        onSelect = { onConfigChange(config.copy(modJava = it)) }
-                                    )
-                                }
-                            }
-                        }
-
-                        BuildMode.APP -> {
-                            Text("Choose Target", color = GlassTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                                StudioOptions.APP_TARGETS.forEach { target ->
-                                    val sel = config.appTarget == target
-                                    val shape = RoundedCornerShape(14.dp)
-                                    Row(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(shape)
-                                            .background(
-                                                if (sel) settings.accentColor.copy(alpha = 0.22f)
-                                                else Color.White.copy(alpha = 0.05f)
-                                            )
-                                            .border(if (sel) 1.3.dp else 0.8.dp, if (sel) settings.accentColor else Color.White.copy(alpha = 0.14f), shape)
-                                            .clickable {
-                                                val defaultStack = if (target == "Mobile Game") StudioOptions.APP_STACKS_GAME.first() else StudioOptions.APP_STACKS_ANDROID.first()
-                                                onConfigChange(config.copy(appTarget = target, appStack = defaultStack))
-                                            }
-                                            .padding(vertical = 12.dp, horizontal = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = if (target == "Mobile Game") Icons.Default.SportsEsports else Icons.Default.PhoneAndroid,
-                                            contentDescription = target,
-                                            tint = if (sel) settings.accentColor else GlassTextSecondary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            text = target,
-                                            color = if (sel) GlassTextPrimary else GlassTextSecondary,
-                                            fontSize = 12.sp,
-                                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium
-                                        )
-                                    }
-                                }
-                            }
-                            val stacks = if (config.appTarget == "Mobile Game") StudioOptions.APP_STACKS_GAME else StudioOptions.APP_STACKS_ANDROID
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("Framework / Engine", color = GlassTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                                ScrollableChipRow(
-                                    items = stacks,
-                                    selected = config.appStack,
-                                    settings = settings,
-                                    onSelect = { onConfigChange(config.copy(appStack = it)) }
-                                )
-                            }
-                        }
-
-                        BuildMode.SCRIPT -> {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("install.sh Preset", color = GlassTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                                ScrollableChipRow(
-                                    items = StudioOptions.SCRIPT_TYPES,
-                                    selected = config.scriptType,
-                                    settings = settings,
-                                    onSelect = { onConfigChange(config.copy(scriptType = it)) }
-                                )
-                            }
-                            GlassSelectorField(
-                                label = "Target Environment",
-                                selectedValue = config.scriptEnv,
-                                options = StudioOptions.SCRIPT_ENVS,
-                                settings = settings,
-                                onSelect = { onConfigChange(config.copy(scriptEnv = it)) }
-                            )
-                        }
-
-                        BuildMode.LAUNCHER -> {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("Edition Blueprint", color = GlassTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                                ScrollableChipRow(
-                                    items = StudioOptions.LAUNCHER_EDITIONS,
-                                    selected = config.launcherEdition,
-                                    settings = settings,
-                                    onSelect = { onConfigChange(config.copy(launcherEdition = it)) }
-                                )
-                            }
-                            GlassSelectorField(
-                                label = "Platform",
-                                selectedValue = config.launcherPlatform,
-                                options = StudioOptions.LAUNCHER_PLATFORMS,
-                                settings = settings,
-                                onSelect = { onConfigChange(config.copy(launcherPlatform = it)) }
-                            )
-                            Text(
-                                text = "Tip: Apne launcher ka MC version, custom branding aur auto-updater neeche 'Describe What To Build' mein likh sakte ho.",
-                                color = GlassTextSecondary,
-                                fontSize = 11.sp
-                            )
-                        }
+                        Text(mode.shortLabel, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -1024,115 +964,56 @@ private fun BuildTab(
         GlassCard(settings = settings) {
             GlassSectionHeader(
                 title = "Smart AI Pipeline",
-                subtitle = "${settings.defaultModel} • auto-switch on 429/503/timeout (${settings.requestTimeoutMinutes}m)",
+                subtitle = "Model: ${activeModel.ifBlank { "None" }} • Fallback: ${if (settings.smartFallbackEnabled) "ON" else "OFF"}",
                 settings = settings,
                 trailing = {
                     Switch(
                         checked = settings.smartFallbackEnabled,
                         onCheckedChange = onToggleFallback,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = settings.accentColor,
-                            uncheckedThumbColor = GlassTextSecondary,
-                            uncheckedTrackColor = Color.White.copy(alpha = 0.14f)
-                        )
+                        colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = settings.accentColor)
                     )
                 }
             )
             Spacer(Modifier.height(10.dp))
-            Text("Project Name", color = GlassTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+            Text("Project Name", color = GlassTextSecondary, fontSize = 11.sp)
             Spacer(Modifier.height(5.dp))
             GlassInputField(
                 value = config.projectName,
                 onValueChange = { onConfigChange(config.copy(projectName = it)) },
-                placeholder = when (config.mode) {
-                    BuildMode.PLUGIN -> "e.g. HyperEconomy"
-                    BuildMode.MOD -> "e.g. StarlightBiomes"
-                    BuildMode.APP -> "e.g. NeonPulse"
-                    BuildMode.SCRIPT -> "e.g. minx-panel-setup"
-                    BuildMode.LAUNCHER -> "e.g. MyCraftEdition"
-                },
+                placeholder = "e.g. CoreMenuX",
                 settings = settings
             )
             Spacer(Modifier.height(10.dp))
-            Text("Describe What To Build", color = GlassTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+            Text("Describe What To Build", color = GlassTextSecondary, fontSize = 11.sp)
             Spacer(Modifier.height(5.dp))
             GlassInputField(
                 value = config.prompt,
                 onValueChange = { onConfigChange(config.copy(prompt = it)) },
-                placeholder = "Features, commands, UI screens, dependencies, security rules...",
+                placeholder = "Features, GUIs, commands, multi-file requirements...",
                 settings = settings,
                 singleLine = false,
-                minLines = 3,
-                maxLines = 6
+                minLines = 4,
+                maxLines = 8
             )
-
-            val starters = remember(config.mode, config.appTarget) {
-                when (config.mode) {
-                    BuildMode.PLUGIN -> listOf("Economy + Shop GUI", "Anti-Grief Claims", "Cross-Server Chat")
-                    BuildMode.MOD -> listOf("Magic Weapons Pack", "HUD FPS Optimizer", "Custom Dungeon Boss")
-                    BuildMode.APP -> if (config.appTarget == "Mobile Game")
-                        listOf("Neon Space Shooter", "Cyber Endless Runner", "Retro Block Puzzle")
-                    else
-                        listOf("Habit Tracker Glass UI", "AI Notes App", "Expense Manager")
-                    BuildMode.SCRIPT -> listOf("Web Monitoring Panel", "MC Paper Auto-Install", "24/7 Watchdog Restart")
-                    BuildMode.LAUNCHER -> listOf("Dark Neon Edition", "Modpack Installer Hub", "Low-RAM Mobile Client")
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            ScrollableChipRow(
-                items = starters,
-                selected = "",
-                settings = settings,
-                onSelect = { starter -> onConfigChange(config.copy(prompt = starter)) }
-            )
-
-            if (isBuilding) {
-                Spacer(Modifier.height(12.dp))
-                LinearProgressIndicator(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(4.dp)
-                        .clip(CircleShape),
-                    color = settings.accentColor,
-                    trackColor = Color.White.copy(alpha = 0.12f)
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "Contacting $activeModel (timeout ${settings.requestTimeoutMinutes}m)...",
-                    color = settings.accentColor,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace
-                )
-            }
-
             Spacer(Modifier.height(14.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 LiquidActionButton(
-                    text = if (isBuilding) "Building..." else "Build with Gemini",
+                    text = if (isBuilding) "Building..." else if (config.editingProjectId != null) "Update Project" else "Build with Gemini",
                     settings = settings,
                     enabled = !isBuilding,
                     onClick = onStartBuild,
                     modifier = Modifier.weight(1f),
                     leadingIcon = {
-                        if (isBuilding) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                color = Color.White,
-                                strokeWidth = 2.dp
-                            )
-                        } else {
-                            Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                        }
+                        if (isBuilding) CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color.White, strokeWidth = 2.dp)
+                        else Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                     }
                 )
-                val demoShape = RoundedCornerShape(16.dp)
                 Box(
                     modifier = Modifier
                         .height(50.dp)
-                        .clip(demoShape)
+                        .clip(RoundedCornerShape(16.dp))
                         .background(Color.White.copy(alpha = 0.07f))
-                        .border(1.dp, settings.accentColor.copy(alpha = 0.45f), demoShape)
+                        .border(1.dp, settings.accentColor.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
                         .clickable(enabled = !isBuilding) { onLoadDemo() }
                         .padding(horizontal = 14.dp),
                     contentAlignment = Alignment.Center
@@ -1141,44 +1022,6 @@ private fun BuildTab(
                 }
             }
         }
-
-        Spacer(Modifier.height(12.dp))
-    }
-}
-
-@Composable
-private fun ToggleRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    settings: StudioSettingsState,
-    onCheckedChange: (Boolean) -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color.White.copy(alpha = 0.04f))
-            .border(0.8.dp, Color.White.copy(alpha = 0.09f), RoundedCornerShape(12.dp))
-            .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 12.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(text = title, color = GlassTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            Text(text = subtitle, color = GlassTextSecondary, fontSize = 10.sp)
-        }
-        Spacer(Modifier.width(8.dp))
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
-                checkedTrackColor = settings.accentColor,
-                uncheckedThumbColor = GlassTextSecondary,
-                uncheckedTrackColor = Color.White.copy(alpha = 0.14f)
-            )
-        )
     }
 }
 
@@ -1187,131 +1030,96 @@ private fun ProjectsTab(
     projects: List<SavedProject>,
     settings: StudioSettingsState,
     onOpenProject: (SavedProject) -> Unit,
+    onUpdateProject: (SavedProject) -> Unit,
+    onDownloadZip: (SavedProject) -> Unit,
+    onFetchErrorLog: (SavedProject) -> Unit,
+    onOpenRepo: (SavedProject) -> Unit,
     onDeleteProject: (SavedProject) -> Unit,
     onLoadDemo: () -> Unit
 ) {
     var query by remember { mutableStateOf("") }
-    var filterMode by remember { mutableStateOf("All") }
-    val filters = listOf("All") + BuildMode.entries.map { it.shortLabel }
-
-    val filtered = remember(projects.toList(), query, filterMode) {
-        projects.filter { p ->
-            val matchesMode = filterMode == "All" || p.mode.shortLabel.equals(filterMode, ignoreCase = true)
-            val q = query.trim()
-            val matchesQuery = q.isEmpty() ||
-                p.name.contains(q, ignoreCase = true) ||
-                p.summary.contains(q, ignoreCase = true)
-            matchesMode && matchesQuery
-        }
+    val filtered = projects.filter {
+        query.isBlank() || it.name.contains(query, ignoreCase = true) || it.summary.contains(query, ignoreCase = true)
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp)
-    ) {
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(4.dp))
         GlassInputField(
             value = query,
             onValueChange = { query = it },
-            placeholder = "Search generated projects...",
+            placeholder = "Search projects...",
             settings = settings,
-            trailing = {
-                Icon(Icons.Default.Search, contentDescription = null, tint = GlassTextSecondary, modifier = Modifier.size(18.dp))
-            }
-        )
-        Spacer(Modifier.height(10.dp))
-        ScrollableChipRow(
-            items = filters,
-            selected = filterMode,
-            settings = settings,
-            onSelect = { filterMode = it }
+            trailing = { Icon(Icons.Default.Search, contentDescription = null, tint = GlassTextSecondary, modifier = Modifier.size(18.dp)) }
         )
         Spacer(Modifier.height(10.dp))
 
         if (filtered.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                GlassCard(settings = settings, modifier = Modifier.fillMaxWidth()) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.Default.Folder, contentDescription = null, tint = settings.accentColor, modifier = Modifier.size(40.dp))
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            text = if (projects.isEmpty()) "No Projects Yet" else "No Matches",
-                            color = GlassTextPrimary,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = "Build something in the Build tab or load a sample blueprint.",
-                            color = GlassTextSecondary,
-                            fontSize = 12.sp
-                        )
-                        if (projects.isEmpty()) {
-                            Spacer(Modifier.height(14.dp))
-                            LiquidActionButton(
-                                text = "Load Sample Blueprint",
-                                settings = settings,
-                                onClick = onLoadDemo,
-                                modifier = Modifier.fillMaxWidth(0.75f)
-                            )
-                        }
-                    }
+            GlassCard(settings = settings) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.Folder, contentDescription = null, tint = settings.accentColor, modifier = Modifier.size(36.dp))
+                    Spacer(Modifier.height(8.dp))
+                    Text("No Projects Yet", color = GlassTextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(10.dp))
+                    LiquidActionButton(text = "Load Demo", settings = settings, onClick = onLoadDemo, modifier = Modifier.fillMaxWidth(0.6f))
                 }
             }
         } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(bottom = 16.dp)
-            ) {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 16.dp)) {
                 items(filtered, key = { it.id }) { proj ->
-                    GlassCard(
-                        settings = settings,
-                        modifier = Modifier.clickable { onOpenProject(proj) }
-                    ) {
+                    var menuExpanded by remember { mutableStateOf(false) }
+                    GlassCard(settings = settings, modifier = Modifier.clickable { onUpdateProject(proj) }) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(settings.accentColor.copy(alpha = 0.16f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(Icons.Default.Code, contentDescription = null, tint = settings.accentColor, modifier = Modifier.size(20.dp))
-                            }
-                            Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = proj.name,
-                                    color = GlassTextPrimary,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Text(proj.name, color = GlassTextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                                 Text(
                                     text = "${proj.mode.shortLabel} • ${proj.files.size} files • ${proj.createdAt}",
                                     color = settings.accentColor,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium
+                                    fontSize = 11.sp
+                                )
+                                Text(
+                                    text = "Tap card to Update in Build",
+                                    color = GlassTextSecondary,
+                                    fontSize = 10.sp
                                 )
                             }
-                            IconButton(onClick = { onDeleteProject(proj) }) {
-                                Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFFFB7185), modifier = Modifier.size(19.dp))
+                            Box {
+                                IconButton(onClick = { menuExpanded = true }) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = "More", tint = GlassTextPrimary)
+                                }
+                                DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text("Update Project") },
+                                        leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                                        onClick = { menuExpanded = false; onUpdateProject(proj) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Download ZIP") },
+                                        leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
+                                        onClick = { menuExpanded = false; onDownloadZip(proj) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("GitHub Error Log") },
+                                        leadingIcon = { Icon(Icons.Default.Terminal, contentDescription = null) },
+                                        onClick = { menuExpanded = false; onFetchErrorLog(proj) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Open Files") },
+                                        leadingIcon = { Icon(Icons.Default.Code, contentDescription = null) },
+                                        onClick = { menuExpanded = false; onOpenProject(proj) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Open GitHub Repo") },
+                                        leadingIcon = { Icon(Icons.Default.OpenInBrowser, contentDescription = null) },
+                                        onClick = { menuExpanded = false; onOpenRepo(proj) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Delete") },
+                                        leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null) },
+                                        onClick = { menuExpanded = false; onDeleteProject(proj) }
+                                    )
+                                }
                             }
                         }
-                        if (proj.summary.isNotBlank()) {
-                            Spacer(Modifier.height(6.dp))
-                            Text(proj.summary, color = GlassTextSecondary, fontSize = 11.sp)
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "Model: ${proj.modelUsed}",
-                            color = GlassTextSecondary.copy(alpha = 0.8f),
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
                     }
                 }
             }
@@ -1322,130 +1130,148 @@ private fun ProjectsTab(
 @Composable
 private fun LiveTab(
     logs: List<LogEntry>,
+    attempts: List<AttemptTrackerItem>,
     settings: StudioSettingsState,
     isBuilding: Boolean,
+    lastRunSucceeded: Boolean,
+    lastBuiltProject: SavedProject?,
     activeModel: String,
-    onClearLogs: () -> Unit,
-    onCopyAll: () -> Unit
+    onResetLive: () -> Unit,
+    onDownloadZip: (SavedProject) -> Unit,
+    onOpenRepo: () -> Unit
 ) {
-    var filter by remember { mutableStateOf("All") }
-    val filtered = remember(logs.toList(), filter) {
-        when (filter) {
-            "Models" -> logs.filter { it.level == LogLevel.MODEL || it.level == LogLevel.FALLBACK }
-            "Errors" -> logs.filter { it.level == LogLevel.ERROR || it.level == LogLevel.WARN }
-            "Success" -> logs.filter { it.level == LogLevel.SUCCESS || it.level == LogLevel.INFO }
-            else -> logs
-        }
-    }
     val listState = rememberLazyListState()
-
-    LaunchedEffect(filtered.size) {
-        if (filtered.isNotEmpty()) {
-            try {
-                listState.animateScrollToItem(filtered.lastIndex)
-            } catch (_: Throwable) {
-            }
+    LaunchedEffect(logs.size) {
+        if (logs.isNotEmpty()) {
+            try { listState.animateScrollToItem(logs.lastIndex) } catch (_: Throwable) {}
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp)
-    ) {
+    val hasFailed = logs.any { it.level == LogLevel.ERROR } && !isBuilding
+
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(4.dp))
-        GlassCard(settings = settings, contentPadding = 12.dp) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Terminal, contentDescription = null, tint = settings.accentColor, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Live Console", color = GlassTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                    Text(
-                        text = "Active: $activeModel | Fallback: ${if (settings.smartFallbackEnabled) "ON" else "OFF"} | ${settings.requestTimeoutMinutes}m",
-                        color = GlassTextSecondary,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-                IconButton(onClick = onCopyAll, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = "Copy", tint = GlassTextSecondary, modifier = Modifier.size(17.dp))
-                }
-                IconButton(onClick = onClearLogs, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.Delete, contentDescription = "Clear", tint = GlassTextSecondary, modifier = Modifier.size(17.dp))
-                }
-            }
-            if (isBuilding) {
-                Spacer(Modifier.height(8.dp))
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
-                    color = settings.accentColor,
-                    trackColor = Color.White.copy(alpha = 0.1f)
+
+        if (isBuilding || attempts.isNotEmpty()) {
+            GlassCard(settings = settings, contentPadding = 12.dp) {
+                Text(
+                    text = if (isBuilding) "Generating via ${activeModel.ifBlank { "Model" }}..." else "Attempt Summary",
+                    color = GlassTextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
                 )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    attempts.forEach { item ->
+                        val bg = when (item.status) {
+                            AttemptStatus.SUCCESS -> Color(0xFF10B981).copy(alpha = 0.25f)
+                            AttemptStatus.FAILED -> Color(0xFFEF4444).copy(alpha = 0.28f)
+                            AttemptStatus.RUNNING -> settings.accentColor.copy(alpha = 0.28f)
+                            AttemptStatus.PENDING -> Color.White.copy(alpha = 0.06f)
+                        }
+                        val border = when (item.status) {
+                            AttemptStatus.SUCCESS -> Color(0xFF34D399)
+                            AttemptStatus.FAILED -> Color(0xFFFB7185)
+                            AttemptStatus.RUNNING -> settings.accentColor
+                            AttemptStatus.PENDING -> Color.White.copy(alpha = 0.14f)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(bg)
+                                .border(1.dp, border, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "Attempt ${item.attemptNumber}: ${item.status.name}",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+                if (isBuilding) {
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(3.dp), color = settings.accentColor)
+                }
             }
+            Spacer(Modifier.height(10.dp))
         }
-        Spacer(Modifier.height(10.dp))
-        ScrollableChipRow(
-            items = listOf("All", "Models", "Success", "Errors"),
-            selected = filter,
-            settings = settings,
-            onSelect = { filter = it }
-        )
-        Spacer(Modifier.height(10.dp))
+
         GlassCard(
             settings = settings,
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .padding(bottom = 12.dp),
+            modifier = Modifier.fillMaxWidth().weight(1f),
             contentPadding = 10.dp
         ) {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                items(filtered, key = { it.id }) { entry ->
-                    val badgeColor = when (entry.level) {
-                        LogLevel.SUCCESS -> Color(0xFF34D399)
-                        LogLevel.MODEL -> settings.accentColor
-                        LogLevel.FALLBACK -> Color(0xFFFBBF24)
-                        LogLevel.WARN -> Color(0xFFFB923C)
-                        LogLevel.ERROR -> Color(0xFFFB7185)
-                        LogLevel.INFO -> Color(0xFF94A3B8)
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xFF060A15).copy(alpha = 0.72f))
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Text(
-                            text = "[${entry.timestamp}]",
-                            color = GlassTextSecondary.copy(alpha = 0.7f),
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = entry.level.name,
-                            color = badgeColor,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = entry.message,
-                            color = GlassTextPrimary,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.weight(1f)
-                        )
+            if (logs.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text("Idle — start a build to see live progress.", color = GlassTextSecondary, fontSize = 12.sp)
+                }
+            } else {
+                LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(logs, key = { it.id }) { entry ->
+                        val col = when (entry.level) {
+                            LogLevel.SUCCESS -> Color(0xFF34D399)
+                            LogLevel.ERROR -> Color(0xFFFB7185)
+                            LogLevel.FALLBACK -> Color(0xFFFBBF24)
+                            LogLevel.WARN -> Color(0xFFFB923C)
+                            LogLevel.MODEL -> settings.accentColor
+                            LogLevel.INFO -> Color(0xFF94A3B8)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF060A15).copy(alpha = 0.72f))
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Text(entry.level.label, color = col, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                            Spacer(Modifier.width(6.dp))
+                            Text(entry.message, color = col, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                        }
                     }
                 }
             }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (lastRunSucceeded && lastBuiltProject != null && !isBuilding) {
+                LiquidActionButton(
+                    text = "Download ZIP",
+                    settings = settings,
+                    onClick = { onDownloadZip(lastBuiltProject) },
+                    modifier = Modifier.weight(1f)
+                )
+            } else if (hasFailed) {
+                GlassPillChip(
+                    label = "Reset Live",
+                    selected = true,
+                    settings = settings,
+                    onClick = onResetLive
+                )
+            } else {
+                GlassPillChip(
+                    label = "Reset",
+                    selected = false,
+                    settings = settings,
+                    onClick = onResetLive
+                )
+            }
+
+            GlassPillChip(
+                label = "GitHub Repo",
+                selected = false,
+                settings = settings,
+                onClick = onOpenRepo
+            )
         }
     }
 }
@@ -1453,27 +1279,32 @@ private fun LiveTab(
 @Composable
 private fun SettingsTab(
     settings: StudioSettingsState,
+    onSaveAllAndSync: (StudioSettingsState) -> Unit,
     onUpdateSettings: (StudioSettingsState) -> Unit,
-    onTestGemini: () -> Unit,
-    onDiscoverModels: () -> Unit,
-    onVerifyGitHub: () -> Unit,
     onReplaySplash: () -> Unit,
     onResetTheme: () -> Unit,
     onClearProjects: () -> Unit,
     onLog: (LogLevel, String) -> Unit
 ) {
     val context = LocalContext.current
-    var apiKeyDraft by remember(settings.geminiApiKey) { mutableStateOf(settings.geminiApiKey) }
-    var showApiKey by remember { mutableStateOf(false) }
-    var githubPatDraft by remember(settings.githubPat) { mutableStateOf(settings.githubPat) }
-    var showGithubPat by remember { mutableStateOf(false) }
-    var timeoutDraft by remember(settings.requestTimeoutMinutes) {
-        mutableStateOf(settings.requestTimeoutMinutes.toString())
+    val keyDrafts = remember {
+        mutableStateListOf<ApiKeyEntry>().apply {
+            if (settings.apiKeys.isNotEmpty()) addAll(settings.apiKeys)
+            else if (settings.geminiApiKey.isNotBlank()) add(ApiKeyEntry(label = "Key 1", key = settings.geminiApiKey))
+        }
     }
+    var newKeyLabel by remember { mutableStateOf("") }
+    var newKeyValue by remember { mutableStateOf("") }
+    var showNewKey by remember { mutableStateOf(false) }
 
-    val allModels = remember(settings.extraModels) {
-        GeminiModels.buildOrderedList(settings.extraModels)
-    }
+    var githubPatDraft by remember(settings.githubPat) { mutableStateOf(settings.githubPat) }
+    var githubUserDraft by remember(settings.githubUsername) { mutableStateOf(settings.githubUsername) }
+    var showPat by remember { mutableStateOf(false) }
+
+    var timeoutDraft by remember(settings.requestTimeoutMinutes) { mutableStateOf(settings.requestTimeoutMinutes.toString()) }
+    var attemptsDraft by remember(settings.maxAttempts) { mutableStateOf(settings.maxAttempts.toString()) }
+
+    val models = settings.effectiveModels
 
     Column(
         modifier = Modifier
@@ -1483,394 +1314,212 @@ private fun SettingsTab(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         GlassCard(settings = settings) {
-            GlassSectionHeader(
-                title = "API Keys & Tokens",
-                subtitle = "Stored locally in SharedPreferences",
-                settings = settings,
-                trailing = {
-                    Icon(Icons.Default.Key, contentDescription = null, tint = settings.accentColor, modifier = Modifier.size(19.dp))
-                }
-            )
-            Spacer(Modifier.height(12.dp))
+            GlassSectionHeader("Multi-API Key Vault", "No default models; models appear after saving keys", settings)
+            Spacer(Modifier.height(10.dp))
 
-            Text("Gemini API Key", color = GlassTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-            Spacer(Modifier.height(5.dp))
+            keyDrafts.forEachIndexed { idx, entry ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 3.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color.White.copy(alpha = 0.05f))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(entry.label.ifBlank { "Key ${idx + 1}" }, color = GlassTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text(entry.key.take(8) + "...", color = GlassTextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                    }
+                    IconButton(onClick = { keyDrafts.removeAt(idx) }, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.Delete, contentDescription = "Remove key", tint = Color(0xFFFB7185), modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            GlassInputField(value = newKeyLabel, onValueChange = { newKeyLabel = it }, placeholder = "Key label (e.g. Account 1)", settings = settings)
+            Spacer(Modifier.height(6.dp))
             GlassInputField(
-                value = apiKeyDraft,
-                onValueChange = { apiKeyDraft = it },
+                value = newKeyValue,
+                onValueChange = { newKeyValue = it },
                 placeholder = "AIzaSy...",
                 settings = settings,
-                isSecret = !showApiKey,
+                isSecret = !showNewKey,
                 monospace = true,
                 trailing = {
-                    IconButton(onClick = { showApiKey = !showApiKey }, modifier = Modifier.size(26.dp)) {
-                        Icon(
-                            imageVector = if (showApiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                            contentDescription = if (showApiKey) "Hide API key" else "Show API key",
-                            tint = settings.accentColor,
-                            modifier = Modifier.size(18.dp)
-                        )
+                    IconButton(onClick = { showNewKey = !showNewKey }, modifier = Modifier.size(26.dp)) {
+                        Icon(if (showNewKey) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null, tint = settings.accentColor)
                     }
                 }
             )
             Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                GlassPillChip(
-                    label = "Save Key",
-                    selected = true,
-                    settings = settings,
-                    onClick = {
-                        onUpdateSettings(settings.copy(geminiApiKey = apiKeyDraft.trim()))
-                        onLog(LogLevel.INFO, "Gemini API key saved to SharedPreferences.")
-                        safeToast(context, "Gemini API key saved")
+            GlassPillChip(
+                label = "Add Key",
+                selected = true,
+                settings = settings,
+                onClick = {
+                    val k = newKeyValue.trim()
+                    if (k.isNotBlank()) {
+                        keyDrafts.add(ApiKeyEntry(label = newKeyLabel.trim().ifBlank { "Key ${keyDrafts.size + 1}" }, key = k))
+                        newKeyLabel = ""
+                        newKeyValue = ""
+                        safeToast(context, "Key added (tap Save below)")
                     }
-                )
-                GlassPillChip(
-                    label = "Test Key",
-                    selected = false,
-                    settings = settings,
-                    onClick = {
-                        onUpdateSettings(settings.copy(geminiApiKey = apiKeyDraft.trim()))
-                        onTestGemini()
-                    }
-                )
-            }
+                }
+            )
 
             Spacer(Modifier.height(14.dp))
-            Text("GitHub Personal Access Token (PAT)", color = GlassTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-            Spacer(Modifier.height(5.dp))
+            Text("GitHub PAT", color = GlassTextSecondary, fontSize = 11.sp)
+            Spacer(Modifier.height(4.dp))
             GlassInputField(
                 value = githubPatDraft,
                 onValueChange = { githubPatDraft = it },
                 placeholder = "ghp_... or github_pat_...",
                 settings = settings,
-                isSecret = !showGithubPat,
+                isSecret = !showPat,
                 monospace = true,
                 trailing = {
-                    IconButton(onClick = { showGithubPat = !showGithubPat }, modifier = Modifier.size(26.dp)) {
-                        Icon(
-                            imageVector = if (showGithubPat) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                            contentDescription = if (showGithubPat) "Hide PAT" else "Show PAT",
-                            tint = settings.accentColor,
-                            modifier = Modifier.size(18.dp)
-                        )
+                    IconButton(onClick = { showPat = !showPat }, modifier = Modifier.size(26.dp)) {
+                        Icon(if (showPat) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null, tint = settings.accentColor)
                     }
                 }
             )
             Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                GlassPillChip(
-                    label = "Save PAT",
-                    selected = true,
-                    settings = settings,
-                    onClick = {
-                        onUpdateSettings(settings.copy(githubPat = githubPatDraft.trim()))
-                        onLog(LogLevel.INFO, "GitHub PAT saved to SharedPreferences.")
-                        safeToast(context, "GitHub PAT saved")
-                    }
-                )
-                GlassPillChip(
-                    label = "Verify Token",
-                    selected = false,
-                    settings = settings,
-                    onClick = {
-                        onUpdateSettings(settings.copy(githubPat = githubPatDraft.trim()))
-                        onVerifyGitHub()
-                    }
-                )
-            }
-            if (settings.githubOwnerHint.isNotBlank()) {
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "Connected GitHub account: @${settings.githubOwnerHint}",
-                    color = Color(0xFF34D399),
-                    fontSize = 11.sp
-                )
-            }
-        }
+            Text("GitHub Username", color = GlassTextSecondary, fontSize = 11.sp)
+            Spacer(Modifier.height(4.dp))
+            GlassInputField(value = githubUserDraft, onValueChange = { githubUserDraft = it }, placeholder = "e.g. ryzensmp99", settings = settings)
 
-        GlassCard(settings = settings) {
-            GlassSectionHeader(
-                title = "Gemini Models & Auto-Fallback",
-                subtitle = "Switches automatically on 429 / 503 / timeout",
-                settings = settings,
-                trailing = {
-                    Icon(Icons.Default.Memory, contentDescription = null, tint = settings.accentColor, modifier = Modifier.size(19.dp))
-                }
-            )
-            Spacer(Modifier.height(10.dp))
-            ToggleRow(
-                title = "Smart Auto-Fallback",
-                subtitle = "Enabled by default — seamlessly tries next model in priority order",
-                checked = settings.smartFallbackEnabled,
-                settings = settings,
-                onCheckedChange = {
-                    onUpdateSettings(settings.copy(smartFallbackEnabled = it))
-                    onLog(LogLevel.INFO, "Smart Auto-Fallback ${if (it) "enabled" else "disabled"}")
-                }
-            )
             Spacer(Modifier.height(12.dp))
-            Text(
-                text = "Request Timeout (minutes per model & fallback)",
-                color = GlassTextSecondary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Spacer(Modifier.height(5.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(modifier = Modifier.weight(1f)) {
                     GlassInputField(
                         value = timeoutDraft,
-                        onValueChange = { raw ->
-                            timeoutDraft = raw.filter { it.isDigit() }.take(3)
-                        },
-                        placeholder = "e.g. 20",
+                        onValueChange = { timeoutDraft = it.filter { c -> c.isDigit() }.take(3) },
+                        placeholder = "Timeout (min)",
                         settings = settings,
                         monospace = true
                     )
                 }
-                GlassPillChip(
-                    label = "Save Timeout",
-                    selected = true,
-                    settings = settings,
-                    onClick = {
-                        val mins = (timeoutDraft.toIntOrNull() ?: 20).coerceIn(1, 120)
-                        timeoutDraft = mins.toString()
-                        onUpdateSettings(settings.copy(requestTimeoutMinutes = mins))
-                        onLog(LogLevel.SUCCESS, "Timeout saved: $mins minute(s) per model (also applies on fallback).")
-                        safeToast(context, "Timeout saved: $mins min")
-                    }
-                )
+                Box(modifier = Modifier.weight(1f)) {
+                    GlassInputField(
+                        value = attemptsDraft,
+                        onValueChange = { attemptsDraft = it.filter { c -> c.isDigit() }.take(2) },
+                        placeholder = "Max attempts",
+                        settings = settings,
+                        monospace = true
+                    )
+                }
             }
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = "Current: ${settings.requestTimeoutMinutes} min per model (range: 1–120 min)",
-                color = settings.accentColor.copy(alpha = 0.85f),
-                fontSize = 10.sp
-            )
 
-            Spacer(Modifier.height(12.dp))
-            GlassSelectorField(
-                label = "Default Gemini Model",
-                selectedValue = settings.defaultModel,
-                options = allModels,
+            Spacer(Modifier.height(14.dp))
+            LiquidActionButton(
+                text = "Save Keys, GitHub & Sync Models",
                 settings = settings,
-                valueFormatter = { GeminiModels.displayLabel(it) },
-                onSelect = {
-                    onUpdateSettings(settings.copy(defaultModel = it))
-                    onLog(LogLevel.MODEL, "Default model set to $it")
+                onClick = {
+                    val mins = (timeoutDraft.toIntOrNull() ?: 20).coerceIn(1, 120)
+                    val att = (attemptsDraft.toIntOrNull() ?: 7).coerceIn(1, 50)
+                    val updated = settings.copy(
+                        apiKeys = keyDrafts.toList(),
+                        geminiApiKey = keyDrafts.firstOrNull { it.enabled }?.key ?: newKeyValue.trim(),
+                        githubPat = githubPatDraft.trim(),
+                        githubUsername = githubUserDraft.trim(),
+                        githubOwnerHint = githubUserDraft.trim(),
+                        requestTimeoutMinutes = mins,
+                        maxAttempts = att
+                    )
+                    onSaveAllAndSync(updated)
                 }
             )
-            Spacer(Modifier.height(10.dp))
-            Text(
-                text = "Exact Fallback Priority Chain",
-                color = GlassTextSecondary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Spacer(Modifier.height(6.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                GeminiModels.buildFallbackChain(
-                    selectedModel = settings.defaultModel,
-                    smartFallbackEnabled = true,
-                    extraModels = settings.extraModels
-                ).take(8).forEachIndexed { idx, model ->
+        }
+
+        GlassCard(settings = settings) {
+            GlassSectionHeader("Models Box (${models.size})", "Right-end 3-dot: Move Up / Move Down / Delete", settings)
+            Spacer(Modifier.height(8.dp))
+            if (models.isEmpty()) {
+                Text("No models available. Add an API key and tap Save above.", color = GlassTextSecondary, fontSize = 12.sp)
+            } else {
+                models.forEachIndexed { idx, model ->
+                    var menuOpen by remember(model) { mutableStateOf(false) }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(Color.White.copy(alpha = if (idx == 0) 0.08f else 0.03f))
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .padding(vertical = 3.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.White.copy(alpha = if (idx == 0) 0.09f else 0.04f))
+                            .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "${idx + 1}.",
-                            color = settings.accentColor,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = model,
-                            color = if (idx == 0) GlassTextPrimary else GlassTextSecondary,
+                            text = "${idx + 1}. $model",
+                            color = GlassTextPrimary,
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        if (idx == 0) {
-                            Text("ACTIVE", color = Color(0xFF34D399), fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                        Box {
+                            IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Default.MoreVert, contentDescription = "Model actions", tint = GlassTextPrimary, modifier = Modifier.size(18.dp))
+                            }
+                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("Move Up") },
+                                    onClick = {
+                                        menuOpen = false
+                                        if (idx > 0) {
+                                            val list = models.toMutableList()
+                                            val item = list.removeAt(idx)
+                                            list.add(idx - 1, item)
+                                            onUpdateSettings(settings.copy(modelOrder = list, defaultModel = list.first()))
+                                        }
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Move Down") },
+                                    onClick = {
+                                        menuOpen = false
+                                        if (idx < models.lastIndex) {
+                                            val list = models.toMutableList()
+                                            val item = list.removeAt(idx)
+                                            list.add(idx + 1, item)
+                                            onUpdateSettings(settings.copy(modelOrder = list, defaultModel = list.first()))
+                                        }
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Delete") },
+                                    onClick = {
+                                        menuOpen = false
+                                        val nextList = models.filterNot { it.equals(model, ignoreCase = true) }
+                                        val nextDeleted = (settings.deletedModels + model).distinctBy { it.lowercase() }
+                                        onUpdateSettings(
+                                            settings.copy(
+                                                modelOrder = nextList,
+                                                deletedModels = nextDeleted,
+                                                defaultModel = nextList.firstOrNull().orEmpty()
+                                            )
+                                        )
+                                        onLog(LogLevel.INFO, "Deleted model $model")
+                                    }
+                                )
+                            }
                         }
                     }
                 }
             }
-            Spacer(Modifier.height(10.dp))
-            GlassPillChip(
-                label = "Sync Available Models from API",
-                selected = false,
-                settings = settings,
-                onClick = {
-                    onUpdateSettings(settings.copy(geminiApiKey = apiKeyDraft.trim()))
-                    onDiscoverModels()
-                }
-            )
         }
 
         GlassCard(settings = settings) {
-            GlassSectionHeader(
-                title = "Live Theme & Color Customizer",
-                subtitle = "Liquid dark/neon presets, accent & button glow",
-                settings = settings,
-                trailing = {
-                    Icon(Icons.Default.Palette, contentDescription = null, tint = settings.accentColor, modifier = Modifier.size(19.dp))
-                }
-            )
-            Spacer(Modifier.height(12.dp))
-            Text("Dark / Neon Presets", color = GlassTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-            Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                LocalThemeCatalog.PRESETS.forEach { preset ->
-                    val selected = settings.themePresetId == preset.id
-                    val presetAccent = LocalThemeCatalog.parseColorSafe(preset.accentHex)
-                    val presetBtn = LocalThemeCatalog.parseColorSafe(preset.liquidButtonHex)
-                    val pShape = RoundedCornerShape(14.dp)
-                    Row(
-                        modifier = Modifier
-                            .clip(pShape)
-                            .background(Color.White.copy(alpha = if (selected) 0.12f else 0.04f))
-                            .border(if (selected) 1.4.dp else 0.8.dp, if (selected) presetAccent else Color.White.copy(alpha = 0.12f), pShape)
-                            .clickable {
-                                onUpdateSettings(
-                                    settings.copy(
-                                        themePresetId = preset.id,
-                                        accentHex = preset.accentHex,
-                                        liquidButtonHex = preset.liquidButtonHex,
-                                        secondaryHex = preset.secondaryHex,
-                                        bgTopHex = preset.bgTopHex,
-                                        bgBottomHex = preset.bgBottomHex,
-                                        glowIntensity = preset.glowIntensity
-                                    )
-                                )
-                            }
-                            .padding(horizontal = 11.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(14.dp)
-                                .clip(CircleShape)
-                                .background(Brush.linearGradient(listOf(presetAccent, presetBtn)))
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = preset.label,
-                            color = if (selected) GlassTextPrimary else GlassTextSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                        )
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(12.dp))
-            Text("Accent Color", color = GlassTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-            Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                LocalThemeCatalog.ACCENT_SWATCHES.forEach { (_, hex) ->
-                    val color = LocalThemeCatalog.parseColorSafe(hex)
-                    val selected = settings.accentHex.equals(hex, ignoreCase = true)
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(color)
-                            .border(if (selected) 2.5.dp else 1.dp, if (selected) Color.White else Color.White.copy(alpha = 0.25f), CircleShape)
-                            .clickable {
-                                onUpdateSettings(settings.copy(accentHex = hex, themePresetId = "custom"))
-                            }
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(12.dp))
-            Text("Liquid Button Color", color = GlassTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-            Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                LocalThemeCatalog.BUTTON_SWATCHES.forEach { (_, hex) ->
-                    val color = LocalThemeCatalog.parseColorSafe(hex)
-                    val selected = settings.liquidButtonHex.equals(hex, ignoreCase = true)
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(color)
-                            .border(if (selected) 2.5.dp else 1.dp, if (selected) Color.White else Color.White.copy(alpha = 0.25f), CircleShape)
-                            .clickable {
-                                onUpdateSettings(settings.copy(liquidButtonHex = hex, themePresetId = "custom"))
-                            }
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(12.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Border Glow Intensity", color = GlassTextSecondary, fontSize = 11.sp, modifier = Modifier.weight(1f))
-                Text("${(settings.glowIntensity * 100).toInt()}%", color = settings.accentColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            }
-            Slider(
-                value = settings.glowIntensity,
-                onValueChange = { onUpdateSettings(settings.copy(glowIntensity = it)) },
-                valueRange = 0.25f..1.0f,
-                colors = SliderDefaults.colors(
-                    thumbColor = settings.accentColor,
-                    activeTrackColor = settings.accentColor,
-                    inactiveTrackColor = Color.White.copy(alpha = 0.16f)
-                )
-            )
-        }
-
-        GlassCard(settings = settings) {
-            GlassSectionHeader(
-                title = "Studio Maintenance",
-                subtitle = "Safe local actions & startup animation",
-                settings = settings,
-                trailing = {
-                    Icon(Icons.Default.Shield, contentDescription = null, tint = settings.accentColor, modifier = Modifier.size(18.dp))
-                }
-            )
-            Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            GlassSectionHeader("Theme & Maintenance", "Presets, glow & storage", settings)
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 GlassPillChip("Replay Splash", false, settings, onReplaySplash)
                 GlassPillChip("Reset Theme", false, settings, onResetTheme)
                 GlassPillChip("Clear Projects", false, settings, onClearProjects)
             }
         }
-
-        Spacer(Modifier.height(12.dp))
     }
 }
 
@@ -1887,70 +1536,36 @@ private fun LiquidBottomNavBar(
             .fillMaxWidth()
             .clip(shape)
             .background(Color(0xE8080D1C))
-            .border(
-                width = 1.dp,
-                brush = Brush.horizontalGradient(
-                    listOf(
-                        settings.accentColor.copy(alpha = 0.45f),
-                        Color.White.copy(alpha = 0.12f),
-                        settings.secondaryColor.copy(alpha = 0.45f)
-                    )
-                ),
-                shape = shape
-            )
             .navigationBarsPadding()
             .padding(horizontal = 8.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically
+        horizontalArrangement = Arrangement.SpaceEvenly
     ) {
         NavTab.entries.forEach { tab ->
             val selected = tab == activeTab
-            val icon: ImageVector = when (tab) {
+            val icon = when (tab) {
                 NavTab.BUILD -> Icons.Default.Build
                 NavTab.PROJECTS -> Icons.Default.Folder
                 NavTab.LIVE -> Icons.Default.Terminal
                 NavTab.SETTINGS -> Icons.Default.Settings
             }
-            val tint by animateColorAsState(
-                targetValue = if (selected) settings.accentColor else GlassTextSecondary,
-                animationSpec = tween(220),
-                label = "nav_tint"
-            )
-            val pillShape = RoundedCornerShape(16.dp)
+            val tint by animateColorAsState(if (selected) settings.accentColor else GlassTextSecondary, label = "nav")
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(pillShape)
-                    .background(
-                        if (selected) settings.accentColor.copy(alpha = 0.14f) else Color.Transparent
-                    )
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(if (selected) settings.accentColor.copy(alpha = 0.14f) else Color.Transparent)
                     .clickable { onSelectTab(tab) }
                     .padding(vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Box(contentAlignment = Alignment.TopEnd) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = tab.label,
-                        tint = tint,
-                        modifier = Modifier.size(22.dp)
-                    )
+                    Icon(icon, contentDescription = tab.label, tint = tint, modifier = Modifier.size(22.dp))
                     if (tab == NavTab.PROJECTS && projectCount > 0) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(settings.accentColor)
-                        )
+                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(settings.accentColor))
                     }
                 }
                 Spacer(Modifier.height(3.dp))
-                Text(
-                    text = tab.label,
-                    color = tint,
-                    fontSize = 11.sp,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                )
+                Text(tab.label, color = tint, fontSize = 11.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
             }
         }
     }
@@ -1963,61 +1578,26 @@ private fun ProjectViewerDialog(
     isPushing: Boolean,
     onDismiss: () -> Unit,
     onCopyAll: () -> Unit,
-    onShare: () -> Unit,
+    onDownloadZip: () -> Unit,
     onPushGitHub: () -> Unit
 ) {
     val context = LocalContext.current
-    var selectedFileIndex by remember(project.id) { mutableStateOf(0) }
-    val currentFile = project.files.getOrNull(selectedFileIndex)
+    var selectedIdx by remember(project.id) { mutableStateOf(0) }
+    val currentFile = project.files.getOrNull(selectedIdx)
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        GlassCard(
-            settings = settings,
-            modifier = Modifier
-                .fillMaxWidth(0.95f)
-                .height(620.dp),
-            contentPadding = 14.dp
-        ) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        GlassCard(settings = settings, modifier = Modifier.fillMaxWidth(0.95f).height(600.dp), contentPadding = 14.dp) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = project.name,
-                        color = GlassTextPrimary,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${project.mode.title} • ${project.modelUsed}",
-                        color = settings.accentColor,
-                        fontSize = 11.sp
-                    )
+                    Text(project.name, color = GlassTextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Text("${project.files.size} files • ${project.modelUsed}", color = settings.accentColor, fontSize = 11.sp)
                 }
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Default.Close, contentDescription = "Close", tint = GlassTextSecondary)
-                }
-            }
-            if (project.summary.isNotBlank()) {
-                Text(project.summary, color = GlassTextSecondary, fontSize = 11.sp)
+                IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = null, tint = GlassTextSecondary) }
             }
             Spacer(Modifier.height(8.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                project.files.forEachIndexed { idx, file ->
-                    GlassPillChip(
-                        label = file.path.substringAfterLast('/'),
-                        selected = idx == selectedFileIndex,
-                        settings = settings,
-                        onClick = { selectedFileIndex = idx }
-                    )
+            Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                project.files.forEachIndexed { i, f ->
+                    GlassPillChip(f.path.substringAfterLast('/'), i == selectedIdx, settings) { selectedIdx = i }
                 }
             }
             Spacer(Modifier.height(8.dp))
@@ -2027,61 +1607,66 @@ private fun ProjectViewerDialog(
                     .weight(1f)
                     .clip(RoundedCornerShape(12.dp))
                     .background(Color(0xFF060A15))
-                    .border(0.8.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
                     .padding(10.dp)
             ) {
                 if (currentFile != null) {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = currentFile.path,
-                                color = settings.accentColor,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            IconButton(
-                                onClick = { safeCopyText(context, currentFile.path, currentFile.content) },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = "Copy File", tint = GlassTextSecondary, modifier = Modifier.size(16.dp))
-                            }
-                        }
-                        Spacer(Modifier.height(4.dp))
-                        SelectionContainer {
-                            Text(
-                                text = currentFile.content,
-                                color = Color(0xFFE2E8F0),
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(rememberScrollState())
-                                    .horizontalScroll(rememberScrollState())
-                            )
-                        }
+                    SelectionContainer {
+                        Text(
+                            text = currentFile.content,
+                            color = Color(0xFFE2E8F0),
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState())
+                        )
                     }
                 }
             }
             Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 GlassPillChip("Copy All", false, settings, onCopyAll)
-                GlassPillChip("Share", false, settings, onShare)
-                GlassPillChip(
-                    label = if (isPushing) "Pushing..." else "Push GitHub",
-                    selected = true,
-                    settings = settings,
-                    onClick = onPushGitHub
-                )
+                GlassPillChip("ZIP", false, settings, onDownloadZip)
+                GlassPillChip(if (isPushing) "Pushing..." else "Push GitHub", true, settings, onPushGitHub)
             }
         }
+    }
+}
+
+private fun exportProjectZipToDownloads(context: Context, project: SavedProject): String? {
+    return try {
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            project.files.forEach { file ->
+                val clean = file.path.trim().trimStart('/').ifBlank { "file_${UUID.randomUUID()}.txt" }
+                zos.putNextEntry(ZipEntry(clean))
+                zos.write(file.content.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+        }
+        val bytes = baos.toByteArray()
+        val fileName = "${project.name.replace(Regex("[^a-zA-Z0-9._-]+"), "_")}.zip"
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, "application/zip")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+            resolver.openOutputStream(uri)?.use { it.write(bytes) }
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            "Downloads/$fileName"
+        } else {
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (!dir.exists()) dir.mkdirs()
+            val out = File(dir, fileName)
+            FileOutputStream(out).use { it.write(bytes) }
+            out.absolutePath
+        }
+    } catch (_: Throwable) {
+        null
     }
 }
 
@@ -2089,22 +1674,9 @@ private fun safeCopyText(context: Context, label: String, text: String) {
     try {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.setPrimaryClip(ClipData.newPlainText(label, text))
-        safeToast(context, "Copied to clipboard")
+        safeToast(context, "Copied")
     } catch (_: Throwable) {
         safeToast(context, "Copy failed")
-    }
-}
-
-private fun safeShareText(context: Context, subject: String, text: String) {
-    try {
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, subject)
-            putExtra(Intent.EXTRA_TEXT, text)
-        }
-        context.startActivity(Intent.createChooser(intent, "Share $subject"))
-    } catch (_: Throwable) {
-        safeToast(context, "Share unavailable")
     }
 }
 
