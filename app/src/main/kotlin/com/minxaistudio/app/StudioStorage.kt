@@ -57,7 +57,7 @@ class StudioStorage(context: Context) {
                 discoveredModels = mergedDiscovered,
                 modelOrder = modelOrder,
                 deletedModels = deletedModels,
-                maxAttempts = p.getInt(KEY_MAX_ATTEMPTS, 7).coerceIn(1, 50),
+                maxAttempts = p.getInt(KEY_MAX_ATTEMPTS, 7).coerceIn(1, 100),
                 themePresetId = p.getString(KEY_THEME_PRESET, "cyber_void") ?: "cyber_void",
                 accentHex = p.getString(KEY_ACCENT_HEX, "#00E5FF") ?: "#00E5FF",
                 liquidButtonHex = p.getString(KEY_BUTTON_HEX, "#6366F1") ?: "#6366F1",
@@ -86,10 +86,14 @@ class StudioStorage(context: Context) {
         try {
             val normalizedKeys = state.apiKeys
                 .map { entry ->
+                    val provider = ApiProvider.fromId(entry.provider.id)
+                    val cleanUrl = entry.baseUrl.trim().trimEnd('/').ifBlank { provider.defaultBaseUrl }
                     entry.copy(
                         id = entry.id.ifBlank { UUID.randomUUID().toString() },
                         label = entry.label.trim().ifBlank { "Key" },
-                        key = entry.key.trim()
+                        key = entry.key.trim(),
+                        provider = provider,
+                        baseUrl = cleanUrl
                     )
                 }
                 .filter { it.key.isNotBlank() }
@@ -105,6 +109,8 @@ class StudioStorage(context: Context) {
                         put("label", entry.label)
                         put("key", entry.key)
                         put("enabled", entry.enabled)
+                        put("provider", entry.provider.id)
+                        put("baseUrl", entry.baseUrl)
                     }
                 )
             }
@@ -128,7 +134,7 @@ class StudioStorage(context: Context) {
                 ?.putString(KEY_EXTRA_MODELS, toJsonArray(cleanDiscovered).toString())
                 ?.putString(KEY_MODEL_ORDER, toJsonArray(cleanOrder).toString())
                 ?.putString(KEY_DELETED_MODELS, toJsonArray(state.deletedModels).toString())
-                ?.putInt(KEY_MAX_ATTEMPTS, state.maxAttempts.coerceIn(1, 50))
+                ?.putInt(KEY_MAX_ATTEMPTS, state.maxAttempts.coerceIn(1, 100))
                 ?.putString(KEY_THEME_PRESET, state.themePresetId)
                 ?.putString(KEY_ACCENT_HEX, state.accentHex)
                 ?.putString(KEY_BUTTON_HEX, state.liquidButtonHex)
@@ -236,21 +242,35 @@ class StudioStorage(context: Context) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val key = obj.optString("key", "").trim()
                 if (key.isBlank()) continue
+                val provider = ApiProvider.fromId(obj.optString("provider", ApiProvider.GEMINI.id))
+                val baseUrl = obj.optString("baseUrl", provider.defaultBaseUrl).trim().trimEnd('/')
+                    .ifBlank { provider.defaultBaseUrl }
                 result.add(
                     ApiKeyEntry(
                         id = obj.optString("id", UUID.randomUUID().toString()),
                         label = obj.optString("label", "Key ${i + 1}").ifBlank { "Key ${i + 1}" },
                         key = key,
-                        enabled = obj.optBoolean("enabled", true)
+                        enabled = obj.optBoolean("enabled", true),
+                        provider = provider,
+                        baseUrl = baseUrl
                     )
                 )
             }
         } catch (_: Throwable) {
         }
         if (result.isEmpty() && legacyKey.isNotBlank()) {
-            result.add(ApiKeyEntry(id = "legacy_primary", label = "Primary", key = legacyKey, enabled = true))
+            result.add(
+                ApiKeyEntry(
+                    id = "legacy_primary",
+                    label = "Primary",
+                    key = legacyKey,
+                    enabled = true,
+                    provider = ApiProvider.GEMINI,
+                    baseUrl = ApiProvider.GEMINI.defaultBaseUrl
+                )
+            )
         }
-        return result.distinctBy { it.key }
+        return result.distinctBy { "${it.provider.id}:${it.baseUrl}:${it.key}" }
     }
 
     private fun parseStringList(rawJson: String): List<String> {
