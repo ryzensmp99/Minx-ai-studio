@@ -23,11 +23,17 @@ class StudioStorage(context: Context) {
             val legacyKey = p.getString(KEY_GEMINI_API_KEY, "")?.trim().orEmpty()
             val apiKeys = parseApiKeys(p.getString(KEY_API_KEYS, "[]") ?: "[]", legacyKey)
 
-            val discoveredModels = parseStringList(p.getString(KEY_DISCOVERED_MODELS, "[]") ?: "[]")
-            val legacyExtras = parseStringList(p.getString(KEY_EXTRA_MODELS, "[]") ?: "[]")
+            val discoveredModels = GeminiModels.filterFallbackModels(
+                parseStringList(p.getString(KEY_DISCOVERED_MODELS, "[]") ?: "[]")
+            )
+            val legacyExtras = GeminiModels.filterFallbackModels(
+                parseStringList(p.getString(KEY_EXTRA_MODELS, "[]") ?: "[]")
+            )
             val mergedDiscovered = if (discoveredModels.isNotEmpty()) discoveredModels else legacyExtras
 
-            val modelOrder = parseStringList(p.getString(KEY_MODEL_ORDER, "[]") ?: "[]")
+            val modelOrder = GeminiModels.filterFallbackModels(
+                parseStringList(p.getString(KEY_MODEL_ORDER, "[]") ?: "[]")
+            )
             val deletedModels = parseStringList(p.getString(KEY_DELETED_MODELS, "[]") ?: "[]")
 
             val githubPat = p.getString(KEY_GITHUB_PAT, "")?.trim().orEmpty()
@@ -36,7 +42,9 @@ class StudioStorage(context: Context) {
                 ?.takeIf { it.isNotBlank() }
                 ?: githubOwnerHint
 
-            val savedModel = p.getString(KEY_DEFAULT_MODEL, "")?.trim().orEmpty()
+            val savedModel = GeminiModels.normalizeId(p.getString(KEY_DEFAULT_MODEL, "")?.trim().orEmpty())
+                .takeIf { it.isNotBlank() && !GeminiModels.isArgonExcluded(it) }
+                .orEmpty()
 
             val base = StudioSettingsState(
                 geminiApiKey = apiKeys.firstOrNull { it.enabled }?.key ?: legacyKey,
@@ -102,6 +110,11 @@ class StudioStorage(context: Context) {
             }
 
             val username = state.githubUsername.trim().ifBlank { state.githubOwnerHint.trim() }
+            val cleanDiscovered = GeminiModels.filterFallbackModels(state.discoveredModels)
+            val cleanOrder = GeminiModels.filterFallbackModels(state.modelOrder)
+            val cleanDefault = GeminiModels.normalizeId(state.defaultModel)
+                .takeIf { it.isNotBlank() && !GeminiModels.isArgonExcluded(it) }
+                .orEmpty()
 
             prefs?.edit()
                 ?.putString(KEY_GEMINI_API_KEY, fallbackKey)
@@ -109,11 +122,11 @@ class StudioStorage(context: Context) {
                 ?.putString(KEY_GITHUB_PAT, state.githubPat.trim())
                 ?.putString(KEY_GITHUB_USERNAME, username)
                 ?.putString(KEY_GITHUB_OWNER, username)
-                ?.putString(KEY_DEFAULT_MODEL, GeminiModels.normalizeId(state.defaultModel))
+                ?.putString(KEY_DEFAULT_MODEL, cleanDefault)
                 ?.putBoolean(KEY_SMART_FALLBACK, state.smartFallbackEnabled)
-                ?.putString(KEY_DISCOVERED_MODELS, toJsonArray(state.discoveredModels).toString())
-                ?.putString(KEY_EXTRA_MODELS, toJsonArray(state.discoveredModels).toString())
-                ?.putString(KEY_MODEL_ORDER, toJsonArray(state.modelOrder).toString())
+                ?.putString(KEY_DISCOVERED_MODELS, toJsonArray(cleanDiscovered).toString())
+                ?.putString(KEY_EXTRA_MODELS, toJsonArray(cleanDiscovered).toString())
+                ?.putString(KEY_MODEL_ORDER, toJsonArray(cleanOrder).toString())
                 ?.putString(KEY_DELETED_MODELS, toJsonArray(state.deletedModels).toString())
                 ?.putInt(KEY_MAX_ATTEMPTS, state.maxAttempts.coerceIn(1, 50))
                 ?.putString(KEY_THEME_PRESET, state.themePresetId)
