@@ -248,7 +248,7 @@ private fun MinxStudioRoot(storage: StudioStorage) {
             LogEntry(
                 timestamp = GeminiClient.nowTimestamp(),
                 level = LogLevel.MODEL,
-                message = "Default model: ${settings.defaultModel} | Smart Fallback: ${if (settings.smartFallbackEnabled) "ON" else "OFF"}"
+                message = "Default model: ${settings.defaultModel} | Smart Fallback: ${if (settings.smartFallbackEnabled) "ON" else "OFF"} | Timeout: ${settings.requestTimeoutMinutes}m"
             )
         )
     }
@@ -592,8 +592,8 @@ private fun StudioTopHeader(
                 Text(
                     text = when {
                         isBuilding -> "Generating..."
-                        settings.smartFallbackEnabled -> "Auto-Fallback ON"
-                        else -> "Single Model Mode"
+                        settings.smartFallbackEnabled -> "Auto-Fallback ON • ${settings.requestTimeoutMinutes}m"
+                        else -> "Single Model • ${settings.requestTimeoutMinutes}m"
                     },
                     color = GlassTextSecondary,
                     fontSize = 11.sp,
@@ -1024,7 +1024,7 @@ private fun BuildTab(
         GlassCard(settings = settings) {
             GlassSectionHeader(
                 title = "Smart AI Pipeline",
-                subtitle = "${settings.defaultModel} • auto-switch on 429/503/timeout",
+                subtitle = "${settings.defaultModel} • auto-switch on 429/503/timeout (${settings.requestTimeoutMinutes}m)",
                 settings = settings,
                 trailing = {
                     Switch(
@@ -1099,7 +1099,7 @@ private fun BuildTab(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "Contacting $activeModel...",
+                    text = "Contacting $activeModel (timeout ${settings.requestTimeoutMinutes}m)...",
                     color = settings.accentColor,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace
@@ -1361,7 +1361,7 @@ private fun LiveTab(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Live Console", color = GlassTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                     Text(
-                        text = "Active: $activeModel | Fallback: ${if (settings.smartFallbackEnabled) "ON" else "OFF"}",
+                        text = "Active: $activeModel | Fallback: ${if (settings.smartFallbackEnabled) "ON" else "OFF"} | ${settings.requestTimeoutMinutes}m",
                         color = GlassTextSecondary,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace
@@ -1467,6 +1467,9 @@ private fun SettingsTab(
     var showApiKey by remember { mutableStateOf(false) }
     var githubPatDraft by remember(settings.githubPat) { mutableStateOf(settings.githubPat) }
     var showGithubPat by remember { mutableStateOf(false) }
+    var timeoutDraft by remember(settings.requestTimeoutMinutes) {
+        mutableStateOf(settings.requestTimeoutMinutes.toString())
+    }
 
     val allModels = remember(settings.extraModels) {
         GeminiModels.buildOrderedList(settings.extraModels)
@@ -1606,7 +1609,51 @@ private fun SettingsTab(
                     onLog(LogLevel.INFO, "Smart Auto-Fallback ${if (it) "enabled" else "disabled"}")
                 }
             )
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = "Request Timeout (minutes per model & fallback)",
+                color = GlassTextSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Spacer(Modifier.height(5.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(modifier = Modifier.weight(1f)) {
+                    GlassInputField(
+                        value = timeoutDraft,
+                        onValueChange = { raw ->
+                            timeoutDraft = raw.filter { it.isDigit() }.take(3)
+                        },
+                        placeholder = "e.g. 20",
+                        settings = settings,
+                        monospace = true
+                    )
+                }
+                GlassPillChip(
+                    label = "Save Timeout",
+                    selected = true,
+                    settings = settings,
+                    onClick = {
+                        val mins = (timeoutDraft.toIntOrNull() ?: 20).coerceIn(1, 120)
+                        timeoutDraft = mins.toString()
+                        onUpdateSettings(settings.copy(requestTimeoutMinutes = mins))
+                        onLog(LogLevel.SUCCESS, "Timeout saved: $mins minute(s) per model (also applies on fallback).")
+                        safeToast(context, "Timeout saved: $mins min")
+                    }
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Current: ${settings.requestTimeoutMinutes} min per model (range: 1–120 min)",
+                color = settings.accentColor.copy(alpha = 0.85f),
+                fontSize = 10.sp
+            )
+
+            Spacer(Modifier.height(12.dp))
             GlassSelectorField(
                 label = "Default Gemini Model",
                 selectedValue = settings.defaultModel,
