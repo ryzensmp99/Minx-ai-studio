@@ -24,6 +24,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -52,23 +57,32 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInBrowser
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.SportsEsports
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -79,6 +93,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -96,6 +112,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -112,6 +129,57 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+private data class LocalThemePreset(
+    val id: String,
+    val label: String,
+    val accentHex: String,
+    val liquidButtonHex: String,
+    val secondaryHex: String,
+    val bgTopHex: String,
+    val bgBottomHex: String,
+    val glowIntensity: Float
+)
+
+private object LocalThemeCatalog {
+    val PRESETS = listOf(
+        LocalThemePreset("cyber_void", "Cyber Void", "#00E5FF", "#6366F1", "#A855F7", "#050918", "#0D0720", 0.80f),
+        LocalThemePreset("nebula_violet", "Nebula Violet", "#EC4899", "#C084FC", "#A855F7", "#0F0820", "#07040F", 0.85f),
+        LocalThemePreset("matrix_emerald", "Matrix Emerald", "#10B981", "#06B6D4", "#34D399", "#041612", "#020B09", 0.80f),
+        LocalThemePreset("solar_amber", "Solar Amber", "#F59E0B", "#EF4444", "#FB923C", "#180E04", "#0C0602", 0.80f),
+        LocalThemePreset("arctic_cobalt", "Arctic Cobalt", "#38BDF8", "#3B82F6", "#818CF8", "#061020", "#030712", 0.78f)
+    )
+
+    val ACCENT_SWATCHES = listOf(
+        "Cyan" to "#00E5FF",
+        "Violet" to "#A855F7",
+        "Emerald" to "#10B981",
+        "Rose" to "#F43F5E",
+        "Amber" to "#F59E0B",
+        "Cobalt" to "#3B82F6",
+        "Lime" to "#84CC16",
+        "Magenta" to "#EC4899"
+    )
+
+    val BUTTON_SWATCHES = listOf(
+        "Indigo" to "#6366F1",
+        "Aqua" to "#06B6D4",
+        "Purple" to "#C084FC",
+        "Pink" to "#EC4899",
+        "Teal" to "#14B8A6",
+        "Orange" to "#F97316",
+        "Sky" to "#38BDF8",
+        "Mint" to "#34D399"
+    )
+
+    fun parseColorSafe(hex: String, fallback: Color = Color(0xFF00E5FF)): Color {
+        return try {
+            Color(AndroidColor.parseColor(hex))
+        } catch (_: Throwable) {
+            fallback
+        }
+    }
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -567,7 +635,7 @@ private fun MinxStudioRoot(storage: StudioStorage) {
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = "GitHub Error Log - ${errProj.name}",
+                                text = "GitHub Error Log — ${errProj.name}",
                                 color = GlassTextPrimary,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
@@ -675,46 +743,6 @@ private fun MinxStudioRoot(storage: StudioStorage) {
                 onDismiss = { showSplash = false }
             )
         }
-    }
-}
-
-@Composable
-private fun GlassPillChip(
-    label: String,
-    selected: Boolean,
-    settings: StudioSettingsState,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    val shape = RoundedCornerShape(14.dp)
-    Box(
-        modifier = modifier
-            .clip(shape)
-            .background(
-                if (selected) Brush.horizontalGradient(
-                    listOf(settings.liquidButtonColor, settings.accentColor)
-                )
-                else Brush.horizontalGradient(
-                    listOf(Color.White.copy(alpha = 0.08f), Color.White.copy(alpha = 0.05f))
-                )
-            )
-            .border(
-                width = if (selected) 1.2.dp else 0.8.dp,
-                color = if (selected) Color.White.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.14f),
-                shape = shape
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 7.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            color = if (selected) Color.White else GlassTextPrimary,
-            fontSize = 11.sp,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
     }
 }
 
@@ -874,7 +902,7 @@ private fun BuildTab(
                     )
                 }
                 if (config.editingProjectId != null) {
-                    GlassPillChip(label = "New", selected = false, settings = settings, onClick = onClearEditing)
+                    GlassPillChip("New", false, settings, onClearEditing)
                 }
             }
         }
@@ -891,9 +919,9 @@ private fun BuildTab(
                 }
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (models.isEmpty()) GlassPillChip(label = "Settings", selected = true, settings = settings, onClick = onOpenSettings)
-                    GlassPillChip(label = "Projects", selected = false, settings = settings, onClick = onOpenProjects)
-                    GlassPillChip(label = "Live", selected = false, settings = settings, onClick = onOpenLive)
+                    if (models.isEmpty()) GlassPillChip("Settings", true, settings, onOpenSettings)
+                    GlassPillChip("Projects", false, settings, onOpenProjects)
+                    GlassPillChip("Live", false, settings, onOpenLive)
                 }
             }
         }
@@ -1181,7 +1209,7 @@ private fun LiveTab(
         ) {
             if (logs.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("Idle - start a build to see live progress.", color = GlassTextSecondary, fontSize = 12.sp)
+                    Text("Idle — start a build to see live progress.", color = GlassTextSecondary, fontSize = 12.sp)
                 }
             } else {
                 LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1487,9 +1515,9 @@ private fun SettingsTab(
             GlassSectionHeader("Theme & Maintenance", "Presets, glow & storage", settings)
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                GlassPillChip(label = "Replay Splash", selected = false, settings = settings, onClick = onReplaySplash)
-                GlassPillChip(label = "Reset Theme", selected = false, settings = settings, onClick = onResetTheme)
-                GlassPillChip(label = "Clear Projects", selected = false, settings = settings, onClick = onClearProjects)
+                GlassPillChip("Replay Splash", false, settings, onReplaySplash)
+                GlassPillChip("Reset Theme", false, settings, onResetTheme)
+                GlassPillChip("Clear Projects", false, settings, onClearProjects)
             }
         }
     }
@@ -1569,12 +1597,7 @@ private fun ProjectViewerDialog(
             Spacer(Modifier.height(8.dp))
             Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 project.files.forEachIndexed { i, f ->
-                    GlassPillChip(
-                        label = f.path.substringAfterLast('/'),
-                        selected = i == selectedIdx,
-                        settings = settings,
-                        onClick = { selectedIdx = i }
-                    )
+                    GlassPillChip(f.path.substringAfterLast('/'), i == selectedIdx, settings) { selectedIdx = i }
                 }
             }
             Spacer(Modifier.height(8.dp))
@@ -1600,9 +1623,9 @@ private fun ProjectViewerDialog(
             }
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                GlassPillChip(label = "Copy All", selected = false, settings = settings, onClick = onCopyAll)
-                GlassPillChip(label = "ZIP", selected = false, settings = settings, onClick = onDownloadZip)
-                GlassPillChip(label = if (isPushing) "Pushing..." else "Push GitHub", selected = true, settings = settings, onClick = onPushGitHub)
+                GlassPillChip("Copy All", false, settings, onCopyAll)
+                GlassPillChip("ZIP", false, settings, onDownloadZip)
+                GlassPillChip(if (isPushing) "Pushing..." else "Push GitHub", true, settings, onPushGitHub)
             }
         }
     }
