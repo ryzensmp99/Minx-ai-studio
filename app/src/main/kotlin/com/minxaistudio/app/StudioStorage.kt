@@ -106,10 +106,8 @@ class StudioStorage(context: Context) {
                         summary = obj.optString("summary", ""),
                         modelUsed = obj.optString("modelUsed", GeminiModels.DEFAULT_MODEL),
                         prompt = obj.optString("prompt", ""),
-                        description = obj.optString("description", ""),
                         createdAt = obj.optString("createdAt", ""),
-                        files = files,
-                        githubUrl = obj.optString("githubUrl", "")
+                        files = files
                     )
                 )
             }
@@ -131,9 +129,7 @@ class StudioStorage(context: Context) {
                 obj.put("summary", project.summary)
                 obj.put("modelUsed", project.modelUsed)
                 obj.put("prompt", project.prompt)
-                obj.put("description", project.description)
                 obj.put("createdAt", project.createdAt)
-                obj.put("githubUrl", project.githubUrl)
                 val filesArr = JSONArray()
                 project.files.forEach { file ->
                     val fObj = JSONObject()
@@ -151,11 +147,10 @@ class StudioStorage(context: Context) {
     }
 
     fun resetThemeOnly(current: StudioSettingsState): StudioSettingsState {
-        val preset = ThemeCatalog.PRESETS.first()
         val updated = current.copy(
-            themePresetId = preset.id,
-            accentHex = preset.accentHex,
-            liquidButtonHex = preset.liquidButtonHex,
+            themePresetId = "cyber_void",
+            accentHex = "#00E5FF",
+            liquidButtonHex = "#6366F1",
             secondaryHex = "#A855F7",
             bgTopHex = "#050918",
             bgBottomHex = "#0D0720",
