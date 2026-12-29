@@ -83,7 +83,7 @@ object GeminiClient {
             )
         }
 
-        val effectiveModels = settings.effectiveModels
+        val effectiveModels = GeminiModels.filterFallbackModels(settings.effectiveModels)
         if (effectiveModels.isEmpty()) {
             return@withContext GenerationOutcome(
                 success = false,
@@ -173,7 +173,9 @@ object GeminiClient {
 
         if (wantsLargeProject || collectedFiles.size <= 1) {
             val orderedChain = if (bestModelUsed.isNotBlank()) {
-                listOf(bestModelUsed) + chainModels.filterNot { it.equals(bestModelUsed, ignoreCase = true) }
+                GeminiModels.filterFallbackModels(
+                    listOf(bestModelUsed) + chainModels.filterNot { it.equals(bestModelUsed, ignoreCase = true) }
+                )
             } else {
                 chainModels
             }
@@ -289,11 +291,13 @@ object GeminiClient {
         models: List<String>,
         maxAttempts: Int
     ): List<KeyModelSlot> {
+        val validModels = GeminiModels.filterFallbackModels(models)
+        if (validModels.isEmpty() || keys.isEmpty()) return emptyList()
         val limit = maxAttempts.coerceIn(1, 50)
         val out = mutableListOf<KeyModelSlot>()
         for (attemptIdx in 0 until limit) {
             val keyEntry = keys[attemptIdx % keys.size]
-            val model = models[attemptIdx % models.size]
+            val model = validModels[attemptIdx % validModels.size]
             out.add(
                 KeyModelSlot(
                     keyLabel = keyEntry.label.ifBlank { "Key ${(attemptIdx % keys.size) + 1}" },
@@ -317,6 +321,7 @@ object GeminiClient {
         onModelChanged: (String) -> Unit,
         onAttemptsUpdated: (List<AttemptTrackerItem>) -> Unit
     ): Pair<String, String>? {
+        if (slots.isEmpty()) return null
         val count = if (smartFallbackEnabled) slots.size else 1
         for (index in 0 until count) {
             val slot = slots[index]
@@ -395,7 +400,7 @@ object GeminiClient {
                 res.models.forEach { m ->
                     val norm = GeminiModels.normalizeId(m)
                     val key = norm.lowercase()
-                    if (norm.isNotBlank() && !merged.containsKey(key)) {
+                    if (norm.isNotBlank() && !GeminiModels.isArgonExcluded(norm) && !merged.containsKey(key)) {
                         merged[key] = norm
                     }
                 }
@@ -468,7 +473,7 @@ object GeminiClient {
             for (i in 0 until modelsArr.length()) {
                 val obj = modelsArr.optJSONObject(i) ?: continue
                 val rawName = GeminiModels.normalizeId(obj.optString("name", ""))
-                if (rawName.isBlank()) continue
+                if (rawName.isBlank() || GeminiModels.isArgonExcluded(rawName)) continue
                 val methods = obj.optJSONArray("supportedGenerationMethods")
                 var supportsGenerate = methods == null
                 if (methods != null) {
@@ -545,10 +550,19 @@ object GeminiClient {
             for (file in project.files) {
                 val cleanPath = normalizePath(file.path)
                 if (cleanPath.isEmpty()) continue
+                val existingSha = fetchExistingFileSha(
+                    token = cleanToken,
+                    encodedOwner = encodedOwner,
+                    encodedRepo = encodedRepo,
+                    cleanPath = cleanPath
+                )
                 val encodedContent = Base64.encodeToString(file.content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
                 val filePayload = JSONObject().apply {
                     put("message", "Update $cleanPath via Minx AI Studio")
                     put("content", encodedContent)
+                    if (!existingSha.isNullOrBlank()) {
+                        put("sha", existingSha)
+                    }
                 }
                 val putUrl = "https://api.github.com/repos/$encodedOwner/$encodedRepo/contents/$cleanPath"
                 val putConn = (URL(putUrl).openConnection() as HttpURLConnection).apply {
@@ -574,6 +588,34 @@ object GeminiClient {
             GitHubPushResult(true, repoUrl = repoUrl, message = "Pushed ${project.files.size} file(s) to $login/$repoName")
         } catch (t: Throwable) {
             GitHubPushResult(false, message = t.message ?: "GitHub push failed")
+        }
+    }
+
+    private fun fetchExistingFileSha(
+        token: String,
+        encodedOwner: String,
+        encodedRepo: String,
+        cleanPath: String
+    ): String? {
+        return try {
+            val url = "https://api.github.com/repos/$encodedOwner/$encodedRepo/contents/$cleanPath"
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Accept", "application/vnd.github+json")
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = 15_000
+            }
+            val code = conn.responseCode
+            val body = readStream(if (code in 200..299) conn.inputStream else conn.errorStream)
+            conn.disconnect()
+            if (code in 200..299) {
+                JSONObject(body).optString("sha", "").takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -660,6 +702,9 @@ object GeminiClient {
                 appendLine("Repo: $repo")
                 appendLine("Workflow: $runName (#$runId)")
                 if (htmlUrl.isNotBlank()) appendLine("URL: $htmlUrl")
+                if (project.lastBuildError.isNotBlank()) {
+                    appendLine("Last Local Error: ${project.lastBuildError}")
+                }
                 appendLine("---")
                 if (jobsCode in 200..299) {
                     val jobs = JSONObject(jobsBody).optJSONArray("jobs") ?: JSONArray()
@@ -671,7 +716,7 @@ object GeminiClient {
                             for (s in 0 until steps.length()) {
                                 val step = steps.optJSONObject(s) ?: continue
                                 if (step.optString("conclusion") == "failure") {
-                                    appendLine("  FAIL Step: ${step.optString("name")}")
+                                    appendLine("  FAIL Step: ${step.optString("name")} (exit: ${step.optString("conclusion")})")
                                 }
                             }
                         }
