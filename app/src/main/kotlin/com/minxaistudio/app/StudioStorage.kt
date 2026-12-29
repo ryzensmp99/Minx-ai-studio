@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 class StudioStorage(context: Context) {
 
@@ -18,29 +19,37 @@ class StudioStorage(context: Context) {
     fun loadSettings(): StudioSettingsState {
         return try {
             val p = prefs ?: return StudioSettingsState()
-            val extrasJson = p.getString(KEY_EXTRA_MODELS, "[]") ?: "[]"
-            val extras = mutableListOf<String>()
-            try {
-                val arr = JSONArray(extrasJson)
-                for (i in 0 until arr.length()) {
-                    val item = arr.optString(i, "").trim()
-                    if (item.isNotEmpty()) extras.add(item)
-                }
-            } catch (_: Throwable) {
-            }
 
-            val savedModel = p.getString(KEY_DEFAULT_MODEL, GeminiModels.DEFAULT_MODEL)
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?: GeminiModels.DEFAULT_MODEL
+            val legacyKey = p.getString(KEY_GEMINI_API_KEY, "")?.trim().orEmpty()
+            val apiKeys = parseApiKeys(p.getString(KEY_API_KEYS, "[]") ?: "[]", legacyKey)
 
-            StudioSettingsState(
-                geminiApiKey = p.getString(KEY_GEMINI_API_KEY, "") ?: "",
-                githubPat = p.getString(KEY_GITHUB_PAT, "") ?: "",
-                githubOwnerHint = p.getString(KEY_GITHUB_OWNER, "") ?: "",
+            val discoveredModels = parseStringList(p.getString(KEY_DISCOVERED_MODELS, "[]") ?: "[]")
+            val legacyExtras = parseStringList(p.getString(KEY_EXTRA_MODELS, "[]") ?: "[]")
+            val mergedDiscovered = if (discoveredModels.isNotEmpty()) discoveredModels else legacyExtras
+
+            val modelOrder = parseStringList(p.getString(KEY_MODEL_ORDER, "[]") ?: "[]")
+            val deletedModels = parseStringList(p.getString(KEY_DELETED_MODELS, "[]") ?: "[]")
+
+            val githubPat = p.getString(KEY_GITHUB_PAT, "")?.trim().orEmpty()
+            val githubOwnerHint = p.getString(KEY_GITHUB_OWNER, "")?.trim().orEmpty()
+            val githubUsername = p.getString(KEY_GITHUB_USERNAME, "")?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: githubOwnerHint
+
+            val savedModel = p.getString(KEY_DEFAULT_MODEL, "")?.trim().orEmpty()
+
+            val base = StudioSettingsState(
+                geminiApiKey = apiKeys.firstOrNull { it.enabled }?.key ?: legacyKey,
+                apiKeys = apiKeys,
+                githubPat = githubPat,
+                githubUsername = githubUsername,
+                githubOwnerHint = githubOwnerHint,
                 defaultModel = savedModel,
                 smartFallbackEnabled = p.getBoolean(KEY_SMART_FALLBACK, true),
-                extraModels = extras,
+                discoveredModels = mergedDiscovered,
+                modelOrder = modelOrder,
+                deletedModels = deletedModels,
+                maxAttempts = p.getInt(KEY_MAX_ATTEMPTS, 7).coerceIn(1, 50),
                 themePresetId = p.getString(KEY_THEME_PRESET, "cyber_void") ?: "cyber_void",
                 accentHex = p.getString(KEY_ACCENT_HEX, "#00E5FF") ?: "#00E5FF",
                 liquidButtonHex = p.getString(KEY_BUTTON_HEX, "#6366F1") ?: "#6366F1",
@@ -50,6 +59,15 @@ class StudioStorage(context: Context) {
                 glowIntensity = p.getFloat(KEY_GLOW_INTENSITY, 0.80f).coerceIn(0.25f, 1.0f),
                 requestTimeoutMinutes = p.getInt(KEY_REQUEST_TIMEOUT_MINUTES, 20).coerceIn(1, 120)
             )
+
+            val effective = base.effectiveModels
+            val resolvedDefault = when {
+                effective.isEmpty() -> ""
+                base.defaultModel.isNotBlank() && effective.any { it.equals(base.defaultModel, ignoreCase = true) } ->
+                    effective.first { it.equals(base.defaultModel, ignoreCase = true) }
+                else -> effective.first()
+            }
+            base.copy(defaultModel = resolvedDefault)
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to load settings, using defaults", t)
             StudioSettingsState()
@@ -58,15 +76,46 @@ class StudioStorage(context: Context) {
 
     fun saveSettings(state: StudioSettingsState) {
         try {
-            val arr = JSONArray()
-            state.extraModels.forEach { arr.put(it) }
+            val normalizedKeys = state.apiKeys
+                .map { entry ->
+                    entry.copy(
+                        id = entry.id.ifBlank { UUID.randomUUID().toString() },
+                        label = entry.label.trim().ifBlank { "Key" },
+                        key = entry.key.trim()
+                    )
+                }
+                .filter { it.key.isNotBlank() }
+
+            val fallbackKey = normalizedKeys.firstOrNull { it.enabled }?.key
+                ?: state.geminiApiKey.trim()
+
+            val keysArr = JSONArray()
+            normalizedKeys.forEach { entry ->
+                keysArr.put(
+                    JSONObject().apply {
+                        put("id", entry.id)
+                        put("label", entry.label)
+                        put("key", entry.key)
+                        put("enabled", entry.enabled)
+                    }
+                )
+            }
+
+            val username = state.githubUsername.trim().ifBlank { state.githubOwnerHint.trim() }
+
             prefs?.edit()
-                ?.putString(KEY_GEMINI_API_KEY, state.geminiApiKey.trim())
+                ?.putString(KEY_GEMINI_API_KEY, fallbackKey)
+                ?.putString(KEY_API_KEYS, keysArr.toString())
                 ?.putString(KEY_GITHUB_PAT, state.githubPat.trim())
-                ?.putString(KEY_GITHUB_OWNER, state.githubOwnerHint.trim())
-                ?.putString(KEY_DEFAULT_MODEL, state.defaultModel.trim().ifBlank { GeminiModels.DEFAULT_MODEL })
+                ?.putString(KEY_GITHUB_USERNAME, username)
+                ?.putString(KEY_GITHUB_OWNER, username)
+                ?.putString(KEY_DEFAULT_MODEL, GeminiModels.normalizeId(state.defaultModel))
                 ?.putBoolean(KEY_SMART_FALLBACK, state.smartFallbackEnabled)
-                ?.putString(KEY_EXTRA_MODELS, arr.toString())
+                ?.putString(KEY_DISCOVERED_MODELS, toJsonArray(state.discoveredModels).toString())
+                ?.putString(KEY_EXTRA_MODELS, toJsonArray(state.discoveredModels).toString())
+                ?.putString(KEY_MODEL_ORDER, toJsonArray(state.modelOrder).toString())
+                ?.putString(KEY_DELETED_MODELS, toJsonArray(state.deletedModels).toString())
+                ?.putInt(KEY_MAX_ATTEMPTS, state.maxAttempts.coerceIn(1, 50))
                 ?.putString(KEY_THEME_PRESET, state.themePresetId)
                 ?.putString(KEY_ACCENT_HEX, state.accentHex)
                 ?.putString(KEY_BUTTON_HEX, state.liquidButtonHex)
@@ -102,14 +151,16 @@ class StudioStorage(context: Context) {
                 }
                 list.add(
                     SavedProject(
-                        id = obj.optString("id", java.util.UUID.randomUUID().toString()),
+                        id = obj.optString("id", UUID.randomUUID().toString()),
                         name = obj.optString("name", "Untitled Project"),
                         mode = mode,
                         summary = obj.optString("summary", ""),
-                        modelUsed = obj.optString("modelUsed", GeminiModels.DEFAULT_MODEL),
+                        modelUsed = obj.optString("modelUsed", ""),
                         prompt = obj.optString("prompt", ""),
                         createdAt = obj.optString("createdAt", ""),
-                        files = files
+                        files = files,
+                        repoUrl = obj.optString("repoUrl", ""),
+                        lastBuildError = obj.optString("lastBuildError", "")
                     )
                 )
             }
@@ -132,6 +183,8 @@ class StudioStorage(context: Context) {
                 obj.put("modelUsed", project.modelUsed)
                 obj.put("prompt", project.prompt)
                 obj.put("createdAt", project.createdAt)
+                obj.put("repoUrl", project.repoUrl)
+                obj.put("lastBuildError", project.lastBuildError)
                 val filesArr = JSONArray()
                 project.files.forEach { file ->
                     val fObj = JSONObject()
@@ -162,17 +215,72 @@ class StudioStorage(context: Context) {
         return updated
     }
 
+    private fun parseApiKeys(rawJson: String, legacyKey: String): List<ApiKeyEntry> {
+        val result = mutableListOf<ApiKeyEntry>()
+        try {
+            val arr = JSONArray(rawJson)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val key = obj.optString("key", "").trim()
+                if (key.isBlank()) continue
+                result.add(
+                    ApiKeyEntry(
+                        id = obj.optString("id", UUID.randomUUID().toString()),
+                        label = obj.optString("label", "Key ${i + 1}").ifBlank { "Key ${i + 1}" },
+                        key = key,
+                        enabled = obj.optBoolean("enabled", true)
+                    )
+                )
+            }
+        } catch (_: Throwable) {
+        }
+        if (result.isEmpty() && legacyKey.isNotBlank()) {
+            result.add(ApiKeyEntry(id = "legacy_primary", label = "Primary", key = legacyKey, enabled = true))
+        }
+        return result.distinctBy { it.key }
+    }
+
+    private fun parseStringList(rawJson: String): List<String> {
+        val out = mutableListOf<String>()
+        try {
+            val arr = JSONArray(rawJson)
+            for (i in 0 until arr.length()) {
+                val item = GeminiModels.normalizeId(arr.optString(i, ""))
+                if (item.isNotBlank() && out.none { it.equals(item, ignoreCase = true) }) {
+                    out.add(item)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return out
+    }
+
+    private fun toJsonArray(items: List<String>): JSONArray {
+        val arr = JSONArray()
+        items.map { GeminiModels.normalizeId(it) }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+            .forEach { arr.put(it) }
+        return arr
+    }
+
     companion object {
         private const val TAG = "StudioStorage"
         private const val PREFS_NAME = "minx_ai_studio_prefs_v2"
         private const val MAX_SAVED_PROJECTS = 40
 
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"
+        private const val KEY_API_KEYS = "api_keys_vault"
         private const val KEY_GITHUB_PAT = "github_pat"
+        private const val KEY_GITHUB_USERNAME = "github_username"
         private const val KEY_GITHUB_OWNER = "github_owner"
         private const val KEY_DEFAULT_MODEL = "default_model"
         private const val KEY_SMART_FALLBACK = "smart_fallback"
+        private const val KEY_DISCOVERED_MODELS = "discovered_models"
         private const val KEY_EXTRA_MODELS = "extra_models"
+        private const val KEY_MODEL_ORDER = "model_order"
+        private const val KEY_DELETED_MODELS = "deleted_models"
+        private const val KEY_MAX_ATTEMPTS = "max_attempts"
         private const val KEY_THEME_PRESET = "theme_preset"
         private const val KEY_ACCENT_HEX = "accent_hex"
         private const val KEY_BUTTON_HEX = "button_hex"
