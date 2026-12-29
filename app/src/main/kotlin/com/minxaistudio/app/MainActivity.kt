@@ -1003,48 +1003,17 @@ private fun BuildTab(
                                     onSelect = { onConfigChange(config.copy(launcherEdition = it)) }
                                 )
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Box(modifier = Modifier.weight(1.1f)) {
-                                    GlassSelectorField(
-                                        label = "Platform",
-                                        selectedValue = config.launcherPlatform,
-                                        options = StudioOptions.LAUNCHER_PLATFORMS,
-                                        settings = settings,
-                                        onSelect = { onConfigChange(config.copy(launcherPlatform = it)) }
-                                    )
-                                }
-                                Box(modifier = Modifier.weight(1f)) {
-                                    GlassSelectorField(
-                                        label = "MC Version",
-                                        selectedValue = config.launcherVersion,
-                                        options = StudioOptions.MINECRAFT_VERSIONS,
-                                        settings = settings,
-                                        onSelect = { onConfigChange(config.copy(launcherVersion = it)) }
-                                    )
-                                }
-                            }
-                            ToggleRow(
-                                title = "Custom Branding & Animated Splash",
-                                subtitle = "Own edition name, icon, theme & intro screen",
-                                checked = config.launcherCustomBranding,
+                            GlassSelectorField(
+                                label = "Platform",
+                                selectedValue = config.launcherPlatform,
+                                options = StudioOptions.LAUNCHER_PLATFORMS,
                                 settings = settings,
-                                onCheckedChange = { onConfigChange(config.copy(launcherCustomBranding = it)) }
+                                onSelect = { onConfigChange(config.copy(launcherPlatform = it)) }
                             )
-                            ToggleRow(
-                                title = "Built-in Mod & Resource Manager",
-                                subtitle = "One-click modpack profiles & shader toggles",
-                                checked = config.launcherModManager,
-                                settings = settings,
-                                onCheckedChange = { onConfigChange(config.copy(launcherModManager = it)) }
-                            )
-                            ToggleRow(
-                                title = "Auto-Updater",
-                                subtitle = "Version manifest checks & safe account switcher",
-                                checked = config.launcherAutoUpdater,
-                                settings = settings,
-                                onCheckedChange = {
-                                    onConfigChange(config.copy(launcherAutoUpdater = it))
-                                }
+                            Text(
+                                text = "Tip: Apne launcher ka MC version, custom branding aur auto-updater neeche 'Describe What To Build' mein likh sakte ho.",
+                                color = GlassTextSecondary,
+                                fontSize = 11.sp
                             )
                         }
                     }
