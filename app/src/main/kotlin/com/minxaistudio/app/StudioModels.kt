@@ -3,6 +3,20 @@ package com.minxaistudio.app
 import androidx.compose.ui.graphics.Color
 import java.util.UUID
 
+enum class ApiProvider(val id: String, val label: String, val defaultBaseUrl: String) {
+    GEMINI("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta"),
+    OPENROUTER("openrouter", "OpenRouter", "https://openrouter.ai/api/v1"),
+    CUSTOM("custom", "Custom OpenAI", "https://api.openai.com/v1");
+
+    companion object {
+        fun fromId(raw: String?): ApiProvider {
+            val clean = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.id == clean || it.name.equals(clean, ignoreCase = true) }
+                ?: GEMINI
+        }
+    }
+}
+
 object GeminiModels {
     const val DEFAULT_MODEL = ""
 
@@ -14,22 +28,15 @@ object GeminiModels {
     }
 
     /**
-     * Retains Carbon models while excluding Argon from quota/fallback chains.
+     * All discovered models are kept visible so the user can manually reorder or delete
+     * any entry (including Carbon or Argon) from Models Box.
      */
-    fun isArgonExcluded(modelId: String): Boolean {
-        val lower = normalizeId(modelId).lowercase()
-        return lower.contains("argon")
-    }
-
-    fun isCarbonModel(modelId: String): Boolean {
-        val lower = normalizeId(modelId).lowercase()
-        return lower.contains("carbon")
-    }
+    fun isArgonExcluded(modelId: String): Boolean = false
 
     fun filterFallbackModels(models: List<String>): List<String> {
         return models
             .map { normalizeId(it) }
-            .filter { it.isNotBlank() && !isArgonExcluded(it) }
+            .filter { it.isNotBlank() }
             .distinctBy { it.lowercase() }
     }
 
@@ -43,7 +50,7 @@ object GeminiModels {
 
         discoveredModels
             .map { normalizeId(it) }
-            .filter { it.isNotBlank() && !isArgonExcluded(it) }
+            .filter { it.isNotBlank() }
             .forEach { m ->
                 val key = m.lowercase()
                 if (key !in deletedSet && !available.containsKey(key)) {
@@ -55,7 +62,7 @@ object GeminiModels {
 
         customOrder
             .map { normalizeId(it) }
-            .filter { it.isNotBlank() && !isArgonExcluded(it) }
+            .filter { it.isNotBlank() }
             .forEach { m ->
                 val key = m.lowercase()
                 if (key !in deletedSet && available.containsKey(key)) {
@@ -79,7 +86,7 @@ object GeminiModels {
         deletedModels: List<String> = emptyList(),
         maxAttempts: Int = 7
     ): List<String> {
-        val limit = maxAttempts.coerceIn(1, 50)
+        val limit = maxAttempts.coerceIn(1, 100)
         val deletedSet = deletedModels.map { normalizeId(it).lowercase() }.toSet()
         val cleanSelected = normalizeId(selectedModel)
 
@@ -110,70 +117,24 @@ object GeminiModels {
 
 object StudioOptions {
     val MINECRAFT_VERSIONS: List<String> = listOf(
-        "All Versions (1.21.1+)",
-        "26.3",
-        "26.2",
-        "26.1",
-        "1.21.11",
-        "1.21.10",
-        "1.21.9",
-        "1.21.8",
-        "1.21.7",
-        "1.21.6",
-        "1.21.5",
-        "1.21.4",
-        "1.21.3",
-        "1.21.2",
-        "1.21.1",
-        "1.20.6",
-        "1.20.4",
-        "1.20.1"
+        "All Versions (1.21.1+)", "26.3", "26.2", "26.1",
+        "1.21.11", "1.21.10", "1.21.9", "1.21.8", "1.21.7", "1.21.6",
+        "1.21.5", "1.21.4", "1.21.3", "1.21.2", "1.21.1", "1.20.6", "1.20.4", "1.20.1"
     )
-
     val JAVA_VERSIONS: List<String> = listOf("Java 17", "Java 21", "Java 25")
-
-    val PLUGIN_PLATFORMS: List<String> = listOf(
-        "All-in-One",
-        "Paper",
-        "Spigot",
-        "Purpur",
-        "Bukkit",
-        "Velocity"
-    )
-
+    val PLUGIN_PLATFORMS: List<String> = listOf("All-in-One", "Paper", "Spigot", "Purpur", "Bukkit", "Velocity")
     val MOD_LOADERS: List<String> = listOf("Fabric", "Forge", "NeoForge", "Quilt")
-
     val APP_TARGETS: List<String> = listOf("Android App", "Mobile Game")
-
     val APP_STACKS_ANDROID: List<String> = listOf("Kotlin + Compose", "Kotlin + XML", "Offline-First App")
     val APP_STACKS_GAME: List<String> = listOf("Canvas 2D Engine", "SurfaceView Loop", "Pixel Arcade")
-
-    val SCRIPT_TYPES: List<String> = listOf(
-        "Custom Panel / Dashboard",
-        "Server Setup",
-        "Keepalive / Automation"
-    )
-
+    val SCRIPT_TYPES: List<String> = listOf("Custom Panel / Dashboard", "Server Setup", "Keepalive / Automation")
     val SCRIPT_ENVS: List<String> = listOf("Ubuntu / Debian", "Pterodactyl", "Docker", "Termux")
-
-    val LAUNCHER_EDITIONS: List<String> = listOf(
-        "Standalone Launcher",
-        "Custom Client Edition",
-        "Modpack Launcher"
-    )
-
-    val LAUNCHER_PLATFORMS: List<String> = listOf(
-        "Cross-Platform (Desktop)",
-        "Android (Mobile Edition)",
-        "Windows Only"
-    )
+    val LAUNCHER_EDITIONS: List<String> = listOf("Standalone Launcher", "Custom Client Edition", "Modpack Launcher")
+    val LAUNCHER_PLATFORMS: List<String> = listOf("Cross-Platform (Desktop)", "Android (Mobile Edition)", "Windows Only")
 }
 
 enum class NavTab(val label: String) {
-    BUILD("Build"),
-    PROJECTS("Projects"),
-    LIVE("Live"),
-    SETTINGS("Settings")
+    BUILD("Build"), PROJECTS("Projects"), LIVE("Live"), SETTINGS("Settings")
 }
 
 enum class BuildMode(val shortLabel: String, val title: String, val subtitle: String) {
@@ -217,10 +178,7 @@ data class BuildConfigState(
     }
 }
 
-data class GeneratedFile(
-    val path: String,
-    val content: String
-)
+data class GeneratedFile(val path: String, val content: String)
 
 data class SavedProject(
     val id: String = UUID.randomUUID().toString(),
@@ -236,12 +194,7 @@ data class SavedProject(
 )
 
 enum class LogLevel(val label: String) {
-    INFO("INFO"),
-    MODEL("MODEL"),
-    FALLBACK("FALLBACK"),
-    SUCCESS("SUCCESS"),
-    WARN("WARN"),
-    ERROR("ERROR")
+    INFO("INFO"), MODEL("MODEL"), FALLBACK("FALLBACK"), SUCCESS("SUCCESS"), WARN("WARN"), ERROR("ERROR")
 }
 
 data class LogEntry(
@@ -251,12 +204,7 @@ data class LogEntry(
     val message: String
 )
 
-enum class AttemptStatus {
-    PENDING,
-    RUNNING,
-    SUCCESS,
-    FAILED
-}
+enum class AttemptStatus { PENDING, RUNNING, SUCCESS, FAILED }
 
 data class AttemptTrackerItem(
     val attemptNumber: Int,
@@ -269,17 +217,14 @@ data class ApiKeyEntry(
     val id: String = UUID.randomUUID().toString(),
     val label: String = "",
     val key: String = "",
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    val provider: ApiProvider = ApiProvider.GEMINI,
+    val baseUrl: String = ApiProvider.GEMINI.defaultBaseUrl
 )
 
 data class ThemePreset(
-    val id: String,
-    val name: String,
-    val accentHex: String,
-    val liquidButtonHex: String,
-    val secondaryHex: String,
-    val bgTopHex: String,
-    val bgBottomHex: String
+    val id: String, val name: String, val accentHex: String,
+    val liquidButtonHex: String, val secondaryHex: String, val bgTopHex: String, val bgBottomHex: String
 )
 
 object StudioThemePresets {
@@ -319,7 +264,16 @@ data class StudioSettingsState(
             val fromList = apiKeys.filter { it.enabled && it.key.isNotBlank() }
             if (fromList.isNotEmpty()) return fromList
             return if (geminiApiKey.isNotBlank()) {
-                listOf(ApiKeyEntry(id = "legacy", label = "Primary", key = geminiApiKey.trim(), enabled = true))
+                listOf(
+                    ApiKeyEntry(
+                        id = "legacy",
+                        label = "Primary",
+                        key = geminiApiKey.trim(),
+                        enabled = true,
+                        provider = ApiProvider.GEMINI,
+                        baseUrl = ApiProvider.GEMINI.defaultBaseUrl
+                    )
+                )
             } else {
                 emptyList()
             }
