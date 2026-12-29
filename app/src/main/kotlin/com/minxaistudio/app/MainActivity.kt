@@ -954,7 +954,7 @@ private fun BuildTab(
             Spacer(Modifier.height(14.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 LiquidActionButton(
-                    text = if (isBuilding) "Building..." else if (config.editingProjectId != null) "Update Project" else "Build with Gemini",
+                    text = if (isBuilding) "Building..." else if (config.editingProjectId != null) "Update Project" else "Build with AI",
                     settings = settings,
                     enabled = !isBuilding,
                     onClick = onStartBuild,
@@ -1246,11 +1246,22 @@ private fun SettingsTab(
     val keyDrafts = remember {
         mutableStateListOf<ApiKeyEntry>().apply {
             if (settings.apiKeys.isNotEmpty()) addAll(settings.apiKeys)
-            else if (settings.geminiApiKey.isNotBlank()) add(ApiKeyEntry(label = "Key 1", key = settings.geminiApiKey))
+            else if (settings.geminiApiKey.isNotBlank()) {
+                add(
+                    ApiKeyEntry(
+                        label = "Key 1",
+                        key = settings.geminiApiKey,
+                        provider = ApiProvider.GEMINI,
+                        baseUrl = ApiProvider.GEMINI.defaultBaseUrl
+                    )
+                )
+            }
         }
     }
+    var selectedProvider by remember { mutableStateOf(ApiProvider.GEMINI) }
     var newKeyLabel by remember { mutableStateOf("") }
     var newKeyValue by remember { mutableStateOf("") }
+    var newBaseUrl by remember { mutableStateOf(ApiProvider.GEMINI.defaultBaseUrl) }
     var showNewKey by remember { mutableStateOf(false) }
 
     var githubPatDraft by remember(settings.githubPat) { mutableStateOf(settings.githubPat) }
@@ -1270,7 +1281,7 @@ private fun SettingsTab(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         GlassCard(settings = settings) {
-            GlassSectionHeader("Multi-API Key Vault", "No default models; models appear after saving keys", settings)
+            GlassSectionHeader("Multi-API Key Vault", "Gemini, OpenRouter & Custom OpenAI endpoints", settings)
             Spacer(Modifier.height(10.dp))
 
             keyDrafts.forEachIndexed { idx, entry ->
@@ -1284,8 +1295,20 @@ private fun SettingsTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(entry.label.ifBlank { "Key ${idx + 1}" }, color = GlassTextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        Text(entry.key.take(8) + "...", color = GlassTextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        Text(
+                            text = "${entry.label.ifBlank { "Key ${idx + 1}" }} • ${entry.provider.label}",
+                            color = GlassTextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "${entry.key.take(8)}... • ${entry.baseUrl}",
+                            color = GlassTextSecondary,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                     IconButton(onClick = { keyDrafts.removeAt(idx) }, modifier = Modifier.size(28.dp)) {
                         Icon(Icons.Default.Delete, contentDescription = "Remove key", tint = Color(0xFFFB7185), modifier = Modifier.size(16.dp))
@@ -1294,12 +1317,27 @@ private fun SettingsTab(
             }
 
             Spacer(Modifier.height(8.dp))
-            GlassInputField(value = newKeyLabel, onValueChange = { newKeyLabel = it }, placeholder = "Key label (e.g. Account 1)", settings = settings)
+            Text("Provider", color = GlassTextSecondary, fontSize = 11.sp)
+            Spacer(Modifier.height(5.dp))
+            ScrollableChipRow(
+                items = ApiProvider.entries.map { it.id },
+                selected = selectedProvider.id,
+                settings = settings,
+                onSelect = { id ->
+                    val prov = ApiProvider.fromId(id)
+                    selectedProvider = prov
+                    newBaseUrl = prov.defaultBaseUrl
+                },
+                labelFor = { id -> ApiProvider.fromId(id).label }
+            )
+
+            Spacer(Modifier.height(8.dp))
+            GlassInputField(value = newKeyLabel, onValueChange = { newKeyLabel = it }, placeholder = "Key label (e.g. OpenRouter Free)", settings = settings)
             Spacer(Modifier.height(6.dp))
             GlassInputField(
                 value = newKeyValue,
                 onValueChange = { newKeyValue = it },
-                placeholder = "AIzaSy...",
+                placeholder = if (selectedProvider == ApiProvider.GEMINI) "AIzaSy..." else "sk-... or provider API key",
                 settings = settings,
                 isSecret = !showNewKey,
                 monospace = true,
@@ -1309,6 +1347,14 @@ private fun SettingsTab(
                     }
                 }
             )
+            Spacer(Modifier.height(6.dp))
+            GlassInputField(
+                value = newBaseUrl,
+                onValueChange = { newBaseUrl = it },
+                placeholder = selectedProvider.defaultBaseUrl,
+                settings = settings,
+                monospace = true
+            )
             Spacer(Modifier.height(8.dp))
             GlassPillChip(
                 label = "Add Key",
@@ -1317,7 +1363,15 @@ private fun SettingsTab(
                 onClick = {
                     val k = newKeyValue.trim()
                     if (k.isNotBlank()) {
-                        keyDrafts.add(ApiKeyEntry(label = newKeyLabel.trim().ifBlank { "Key ${keyDrafts.size + 1}" }, key = k))
+                        val cleanUrl = newBaseUrl.trim().trimEnd('/').ifBlank { selectedProvider.defaultBaseUrl }
+                        keyDrafts.add(
+                            ApiKeyEntry(
+                                label = newKeyLabel.trim().ifBlank { "${selectedProvider.label} ${keyDrafts.size + 1}" },
+                                key = k,
+                                provider = selectedProvider,
+                                baseUrl = cleanUrl
+                            )
+                        )
                         newKeyLabel = ""
                         newKeyValue = ""
                         safeToast(context, "Key added (tap Save below)")
@@ -1360,7 +1414,7 @@ private fun SettingsTab(
                 Box(modifier = Modifier.weight(1f)) {
                     GlassInputField(
                         value = attemptsDraft,
-                        onValueChange = { attemptsDraft = it.filter { c -> c.isDigit() }.take(2) },
+                        onValueChange = { attemptsDraft = it.filter { c -> c.isDigit() }.take(3) },
                         placeholder = "Max attempts",
                         settings = settings,
                         monospace = true
@@ -1374,10 +1428,25 @@ private fun SettingsTab(
                 settings = settings,
                 onClick = {
                     val mins = (timeoutDraft.toIntOrNull() ?: 20).coerceIn(1, 120)
-                    val att = (attemptsDraft.toIntOrNull() ?: 7).coerceIn(1, 50)
+                    val att = (attemptsDraft.toIntOrNull() ?: 7).coerceIn(1, 100)
+                    val effectiveKeys = if (keyDrafts.isNotEmpty()) {
+                        keyDrafts.toList()
+                    } else if (newKeyValue.trim().isNotBlank()) {
+                        listOf(
+                            ApiKeyEntry(
+                                label = newKeyLabel.trim().ifBlank { "${selectedProvider.label} 1" },
+                                key = newKeyValue.trim(),
+                                provider = selectedProvider,
+                                baseUrl = newBaseUrl.trim().trimEnd('/').ifBlank { selectedProvider.defaultBaseUrl }
+                            )
+                        )
+                    } else {
+                        emptyList()
+                    }
                     val updated = settings.copy(
-                        apiKeys = keyDrafts.toList(),
-                        geminiApiKey = keyDrafts.firstOrNull { it.enabled }?.key ?: newKeyValue.trim(),
+                        apiKeys = effectiveKeys,
+                        geminiApiKey = effectiveKeys.firstOrNull { it.enabled && it.provider == ApiProvider.GEMINI }?.key
+                            ?: effectiveKeys.firstOrNull { it.enabled }?.key.orEmpty(),
                         githubPat = githubPatDraft.trim(),
                         githubUsername = githubUserDraft.trim(),
                         githubOwnerHint = githubUserDraft.trim(),
